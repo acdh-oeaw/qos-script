@@ -24,7 +24,7 @@ cronjobs:
       repository: ghcr.io/acdh-oeaw/qos-script/qos-script
       tag: "$tag"
     command: [ "/bin/bash" ]
-    args: [ "-c", "python /app/scripts/qos-script-update-redmine --redminePswd $REDMINE_PSWD --rancher --rancherUrl $RANCHER_URL --rancherToken $RANCHER_TOKEN --rancherSkipClusters $SKIP_CLUSTERS --rancherSkipTypes $SKIP_TYPES --verbose" ]
+    args: [ "-c", "exec python /app/scripts/qos-script-update-redmine --rancher --rancherUrl $RANCHER_URL --rancherSkipClusters $SKIP_CLUSTERS --rancherSkipTypes $SKIP_TYPES --verbose" ]
     concurrencyPolicy: Forbid
     failedJobsHistoryLimit: 1
     restartPolicy: OnFailure

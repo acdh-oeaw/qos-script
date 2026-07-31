@@ -25,6 +25,8 @@ class QoSConfig:
     max_concurrent_http: int
     http_timeout: int
     max_retries: int
+    verify_tls: bool
+    max_response_bytes: int
     k8s_requests_per_second: float
     batch_size: int
     batch_delay: float
@@ -38,6 +40,8 @@ class QoSConfig:
             max_concurrent_http=cfg["http"]["max_concurrent"],
             http_timeout=cfg["http"]["timeout_seconds"],
             max_retries=cfg["http"]["max_retries"],
+            verify_tls=cfg["http"]["verify_tls"],
+            max_response_bytes=cfg["http"]["max_response_bytes"],
             k8s_requests_per_second=cfg["k8s"]["requests_per_second"],
             batch_size=cfg["runner"]["batch_size"],
             batch_delay=cfg["runner"]["batch_delay"],
@@ -94,6 +98,7 @@ async def run_checks_for_service(
     bot_protection = detect_bot_protection(
         html=response.get("text", ""),
         headers=response.get("headers", {}),
+        status_code=response.get("status", 0),
     )
     if bot_protection:
         result["checks"] = make_bot_protection_results(bot_protection)
@@ -194,9 +199,12 @@ async def main():
         max_concurrent=config.max_concurrent_http,
         timeout_seconds=config.http_timeout,
         max_retries=config.max_retries,
+        verify_tls=config.verify_tls,
+        max_response_bytes=config.max_response_bytes,
     ) as http_client, PlaywrightPageRenderer(
         timeout_seconds=config.http_timeout,
         max_concurrent=config.max_concurrent_http,
+        verify_tls=config.verify_tls,
     ) as renderer:
         all_results = []
         batch_num = 0

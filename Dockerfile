@@ -1,17 +1,18 @@
-# Use an official Python runtime as a parent image
-FROM python:3.9-slim
+FROM python:3.13-slim
 
-# Set the working directory in the container
 WORKDIR /app
 
-# Copy the current directory contents into the container at /app
-COPY . /app
-
-# Install any needed packages specified in requirements.txt
+COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 RUN playwright install --with-deps chromium
 
-ENV PYTHONPATH=/app
+COPY . /app
 
-# Run script when the container launches
-CMD ["bash", "-c", "while : ; do sleep 600 ;done"]
+RUN useradd --create-home --uid 10001 qos && chown -R qos:qos /app
+USER qos
+
+ENV PYTHONPATH=/app \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+CMD ["python", "/app/scripts/qos-script-update-redmine", "--rancher"]

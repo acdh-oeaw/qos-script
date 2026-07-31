@@ -2,15 +2,12 @@
 import ast
 import importlib
 import inspect
-import os
 import pkgutil
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
-
-import checks
 
 CHECK_DIR = REPO_ROOT / "checks"
 HTTP_CLIENT_PATH = REPO_ROOT / "utils" / "http_client.py"

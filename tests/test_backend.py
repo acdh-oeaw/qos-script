@@ -7,19 +7,20 @@ class DummyResponse:
     def __init__(self, status_code=200, text=''):
         self.status_code = status_code
         self.text = text
+        self.headers = {}
 
 
 class DummySession:
     def __init__(self):
         self.calls = []
 
-    def put(self, url, json=None):
+    def put(self, url, json=None, **kwargs):
         self.calls.append((url, json))
         return DummyResponse()
 
 
 class FailingSession:
-    def put(self, url, json=None):
+    def put(self, url, json=None, **kwargs):
         raise RuntimeError('connection lost')
 
 
@@ -32,6 +33,9 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.redmine._min_interval = 0
         self.redmine._last_request_time = 0
         self.redmine.maxDescriptionBytes = 60000
+        self.redmine._timeout = 1
+        self.redmine._max_retries = 0
+        self.redmine._notifications_disabled = False
 
     def test_formats_redmine_ids_as_textile_links(self):
         report = {
@@ -317,6 +321,28 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.assertIn('Report truncated', description)
         content = description.split('\n\n_Report truncated', 1)[0]
         self.assertTrue(content.splitlines()[-1].endswith('|'))
+
+    def test_summary_update_is_not_retried_to_avoid_duplicate_email(self):
+        calls = []
+
+        def fake_send(method, url, retry=True, **kwargs):
+            calls.append((method, retry))
+            return DummyResponse(status_code=204)
+
+        self.redmine._send = fake_send
+
+        self.assertTrue(self.redmine.saveStructuredReport({}))
+        self.assertEqual(calls, [('put', False)])
+
+    def test_notifications_are_restored_before_summary_update(self):
+        events = []
+        self.redmine.setupNotifications = lambda enabled: events.append(enabled)
+        self.redmine.saveStructuredReport = lambda report: events.append('summary') or True
+
+        self.redmine.begin()
+        self.redmine.end('', [], report={'qos': []})
+
+        self.assertEqual(events, [False, True, 'summary'])
 
 
 if __name__ == '__main__':

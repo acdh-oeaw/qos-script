@@ -1,0 +1,122 @@
+import importlib.machinery
+import importlib.util
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / 'scripts' / 'qos-script-update-redmine'
+loader = importlib.machinery.SourceFileLoader('qos_script_update_redmine', str(SCRIPT_PATH))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+update_script = importlib.util.module_from_spec(spec)
+loader.exec_module(update_script)
+
+
+class UpdateScriptTests(unittest.TestCase):
+    def test_splits_and_sorts_multiple_endpoints(self):
+        endpoints = update_script.split_endpoints(
+            'https://b.example\nhttps://a.example\nhttps://b.example\n'
+        )
+
+        self.assertEqual(endpoints, ['https://a.example', 'https://b.example'])
+
+    def make_args(self):
+        return SimpleNamespace(
+            readOnly=False,
+            rancher=True,
+            rancherUrl='https://rancher.example.invalid/v3',
+            rancherToken='token',
+            rancherProject=None,
+            rancherSkipProjects=None,
+            rancherSkipClusters=None,
+            rancherSkipTypes=[],
+        )
+
+    def test_run_restores_notifications_before_single_summary(self):
+        events = []
+
+        class FakeRecord:
+            def update(self, data):
+                events.append('service-update')
+
+        class FakeBackend:
+            def __init__(self):
+                self.suppressed = False
+
+            def begin(self):
+                self.suppressed = True
+                events.append('suppress')
+
+            def ensureNotificationsEnabled(self):
+                pass
+
+            def restoreNotifications(self):
+                if self.suppressed:
+                    self.suppressed = False
+                    events.append('restore')
+
+            def findRecord(self, item):
+                return FakeRecord()
+
+            def saveStructuredReport(self, report):
+                events.append('summary')
+                return True
+
+        class FakeRancher:
+            def __init__(self, *args):
+                pass
+
+            def harvest(self):
+                return [{'id': 10, 'name': 'service', 'server': 'cluster', 'endpoint': ''}]
+
+        old_backend = update_script.make_backend
+        old_rancher = update_script.Rancher
+        try:
+            update_script.make_backend = lambda args: FakeBackend()
+            update_script.Rancher = FakeRancher
+            result = update_script.run(self.make_args())
+        finally:
+            update_script.make_backend = old_backend
+            update_script.Rancher = old_rancher
+
+        self.assertEqual(result, 0)
+        self.assertEqual(events, ['suppress', 'service-update', 'restore', 'summary'])
+
+    def test_fatal_harvest_does_not_publish_empty_success(self):
+        published_reports = []
+
+        class FakeBackend:
+            def ensureNotificationsEnabled(self):
+                pass
+
+            def restoreNotifications(self):
+                pass
+
+            def saveStructuredReport(self, report):
+                published_reports.append(report)
+                return True
+
+        class FailingRancher:
+            def __init__(self, *args):
+                pass
+
+            def harvest(self):
+                raise RuntimeError('Rancher unavailable')
+
+        old_backend = update_script.make_backend
+        old_rancher = update_script.Rancher
+        try:
+            update_script.make_backend = lambda args: FakeBackend()
+            update_script.Rancher = FailingRancher
+            result = update_script.run(self.make_args())
+        finally:
+            update_script.make_backend = old_backend
+            update_script.Rancher = old_rancher
+
+        self.assertEqual(result, 1)
+        self.assertEqual(len(published_reports), 1)
+        self.assertIn('Fatal run error', published_reports[0]['other_errors'][0])
+
+
+if __name__ == '__main__':
+    unittest.main()

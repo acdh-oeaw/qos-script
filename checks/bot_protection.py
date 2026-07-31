@@ -12,6 +12,7 @@ ALL_CHECK_NAMES = ("Reachability", *CONTENT_CHECK_NAMES)
 def detect_bot_protection(
     html: str = "",
     headers: Optional[Mapping[str, str]] = None,
+    status_code: int = 0,
 ) -> Optional[str]:
     """Return the detected bot-protection provider, if any."""
     normalized_headers = {
@@ -19,8 +20,11 @@ def detect_bot_protection(
         for name, value in (headers or {}).items()
     }
 
-    if "cf-ray" in normalized_headers or "cloudflare" in normalized_headers.get(
-        "server", ""
+    # Cloudflare headers also appear on normal successful CDN responses. Treat
+    # them as a challenge only when the HTTP response itself is unsuccessful.
+    if status_code >= 400 and (
+        "cf-ray" in normalized_headers
+        or "cloudflare" in normalized_headers.get("server", "")
     ):
         return "Cloudflare"
     if any(
@@ -50,7 +54,6 @@ def detect_bot_protection(
             "cf-browser-verification",
             "cf-chl-",
             "cf-turnstile",
-            "cloudflare",
             "ray id",
         )
     ):

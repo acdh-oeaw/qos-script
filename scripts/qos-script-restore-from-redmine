@@ -27,12 +27,6 @@ def parse_args():
     return parser.parse_args()
 
 
-def load_custom_fields(session, base_url):
-    resp = session.get(f'{base_url}/custom_fields.json')
-    resp.raise_for_status()
-    return {item['name']: item for item in resp.json().get('custom_fields', [])}
-
-
 def read_local_domains(home_dir):
     all_domains = set()
     files = []
@@ -54,7 +48,7 @@ def read_local_domains(home_dir):
     return files, all_domains
 
 
-def restore_history(session, base_url, files, all_domains, custom_fields, qos_user_id=460, backup_suffix='_'):
+def restore_history(session, base_url, files, all_domains, qos_user_id=460, backup_suffix='_'):
     for config_path in files:
         with config_path.open('r', encoding='utf-8') as f:
             cfg = json.load(f)
@@ -64,7 +58,10 @@ def restore_history(session, base_url, files, all_domains, custom_fields, qos_us
             if 'ID' not in service:
                 continue
 
-            resp = session.get(f'{base_url}/issues/{service["ID"]}.json?include=journals')
+            resp = session.get(
+                f'{base_url}/issues/{service["ID"]}.json?include=journals',
+                timeout=30,
+            )
             if resp.status_code != 200:
                 continue
 
@@ -126,11 +123,9 @@ def main():
     else:
         session.auth = (args.redmineUser, args.redminePswd)
 
-    custom_fields = load_custom_fields(session, redmine_url)
     files, all_domains = read_local_domains(args.homeDir)
-    restore_history(session, redmine_url, files, all_domains, custom_fields, backup_suffix=args.outputSuffix)
+    restore_history(session, redmine_url, files, all_domains, backup_suffix=args.outputSuffix)
 
 
 if __name__ == '__main__':
     main()
-

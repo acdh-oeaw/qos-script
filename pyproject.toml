@@ -1,0 +1,6 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.ruff.lint]
+select = ["E9", "F"]

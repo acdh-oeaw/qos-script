@@ -1,4 +1,3 @@
-import asyncio
 from bs4 import BeautifulSoup
 from typing import Any, Dict
 from urllib.parse import urljoin

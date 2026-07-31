@@ -25,6 +25,7 @@ class ProcessWorkloadTests(unittest.TestCase):
         self.rancher.base_url = 'https://example.invalid'
         self.rancher.clusters = {'cluster-id': 'test-cluster'}
         self.rancher.session = DummySession()
+        self.rancher._project_users = {}
 
     def make_cfg(self, name='demo', publicEndpoints=None, labels=None):
         if publicEndpoints is None:

@@ -1,21 +1,17 @@
 #!/usr/bin/env python3
 import argparse
 import asyncio
-import json
 import logging
-import logging.handlers
 import os
+import signal
 import sys
-import tempfile
-import traceback
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from acdhQos.backend import *
-from acdhQos.cluster import *
-from acdhQos.redmine_helpers import format_container_description_textile
+from acdhQos.backend import RecordDuplicated, RecordNotFound, Redmine
+from acdhQos.cluster import Rancher
 from checks import (
     bot_protection_from_results,
     detect_bot_protection,
@@ -27,248 +23,278 @@ from config import config as app_config
 from utils.http_client import ResilientHttpClient
 from utils.page_renderer import PlaywrightPageRenderer
 
-parser = argparse.ArgumentParser()
-parser.add_argument('--redmineUrl', default=None)
-parser.add_argument('--redmineUser', default='qosScript')
-parser.add_argument('--redminePswd', default=os.getenv('REDMINE_PSWD'))
-parser.add_argument('--redmineApiKey', default=os.getenv('REDMINE_API_KEY'), help='Redmine API key for token-based authentication (REDMINE_API_KEY env var)')
-parser.add_argument('--redmineLogIssueId', default=18419)
-parser.add_argument('--rancherUrl', default='https://rancher.acdh-dev.oeaw.ac.at/v3')
-parser.add_argument('--rancherToken', default=os.getenv('RANCHER_TOKEN'))
-parser.add_argument('--rancherProject', help='limits Rancher processing to a single project of a given name')
-parser.add_argument('--rancherSkipProjects', nargs='*', help='excludes a given Rancher project(s) from processing')
-parser.add_argument('--rancherSkipClusters', nargs='*', help='excludes a given Rancher cluster(s) from processing')
-parser.add_argument('--rancherSkipTypes', nargs='*', choices=['deployment', 'cronJob', 'daemonSet', 'job', 'statefulSet'], default=['cronJob', 'job'], help='excludes a given type of Rancher workloads')
-parser.add_argument('--rancher', action='store_true', help='process Rancher')
-parser.add_argument('--verbose', action='store_true')
-parser.add_argument('--readOnly', action='store_true', help='Only read data and do not update the backend')
-args = parser.parse_args()
-
-logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
-logger = logging.getLogger()
-
-# file log which will be stored in the `args.redmineLogIssueId` issue description
-(fh, logPath) = tempfile.mkstemp()
-os.close(fh)
-lh2 = logging.FileHandler(logPath, encoding='utf-8')
-lh2.setLevel(logging.WARNING)
-lh2.setFormatter(logging.Formatter('#%(levelname)s: %(message)s'))
-logger.addHandler(lh2)
+logger = logging.getLogger(__name__)
 
 
-def format_checks_for_redmine(checks: List[Dict[str, Any]]) -> str:
-    """Format check results as a Redmine textile table."""
-    lines = ["|_. Check |_. Status |_. Details |"]
-    for c in checks:
-        status_icon = {
-            "PASS": "✅",
-            "FAIL": "❌",
-            "WARN": "⚠️",
-            "ERROR": "🔧",
-            "SKIP": "🛡️",
-        }.get(c.get("status"), "❓")
+class TerminationRequested(RuntimeError):
+    pass
 
-        details = c.get("details", "")
-        if c.get("issues"):
-            details += "\n" + "\n".join(f"* {i}" for i in c["issues"])
 
-        lines.append(f"| {c['check']} | {status_icon} {c.get('status', 'UNKNOWN')} | {details} |")
-    return "\n".join(lines)
+def install_signal_handlers():
+    def terminate(signum, frame):
+        raise TerminationRequested(f'Received signal {signum}')
+
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGINT, terminate)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description='Discover services, run QoS checks, and synchronize Redmine.')
+    parser.add_argument('--redmineUrl', default=None)
+    parser.add_argument('--redmineUser', default=os.getenv('REDMINE_USER', 'qosScript'))
+    parser.add_argument('--redminePswd', default=os.getenv('REDMINE_PSWD'))
+    parser.add_argument('--redmineApiKey', default=os.getenv('REDMINE_API_KEY'))
+    parser.add_argument('--redmineLogIssueId', type=int, default=18419)
+    parser.add_argument('--rancherUrl', default=os.getenv('RANCHER_URL', 'https://rancher.acdh-dev.oeaw.ac.at/v3'))
+    parser.add_argument('--rancherToken', default=os.getenv('RANCHER_TOKEN'))
+    parser.add_argument('--rancherProject')
+    parser.add_argument('--rancherSkipProjects', nargs='*')
+    parser.add_argument('--rancherSkipClusters', nargs='*')
+    parser.add_argument('--rancherSkipTypes', nargs='*', choices=['deployment', 'cronJob', 'daemonSet', 'job', 'statefulSet'], default=['cronJob', 'job'])
+    parser.add_argument('--rancher', action='store_true', help='discover services from Rancher')
+    parser.add_argument('--verbose', action='store_true')
+    parser.add_argument('--readOnly', action='store_true', help='run discovery and checks without updating Redmine')
+    return parser.parse_args()
+
+
+def configure_logging(verbose: bool):
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format='%(asctime)s %(levelname)s %(name)s: %(message)s',
+        stream=sys.stdout,
+        force=True,
+    )
+    if verbose:
+        logging.getLogger('urllib3').setLevel(logging.INFO)
+        logging.getLogger('asyncio').setLevel(logging.INFO)
+
+
+def split_endpoints(value: Any) -> List[str]:
+    return sorted({line.strip() for line in str(value or '').splitlines() if line.strip()})
 
 
 async def run_all_checks(
     endpoint_url: str,
     http_client: ResilientHttpClient,
     renderer: PlaywrightPageRenderer,
-) -> tuple:
-    """Run all checks and return (service_type, check_results)."""
+) -> Tuple[str, List[Dict[str, Any]]]:
     response = await http_client.get(endpoint_url)
     status = response.get('status', 0)
     html = response.get('text', '')
 
-    bot_protection = detect_bot_protection(
-        html=html,
-        headers=response.get('headers', {}),
-    )
+    bot_protection = detect_bot_protection(html=html, headers=response.get('headers', {}), status_code=status)
     if bot_protection:
         return 'Frontend', make_bot_protection_results(bot_protection)
-    
-    # Detect service type (Frontend, Backend, or Unknown)
+
     service_type = detect_service_type(endpoint_url, html, status)
-
-    if response["skipped"]:
-        return service_type, [{
-            "check": "All",
-            "status": "SKIP",
-            "details": f"Skipped: {response['error']}",
-        }]
-
-    if response["error"] or status >= 400:
-        if response.get("error") in ("max_retries_exceeded", "circuit_breaker_open"):
+    if response['skipped']:
+        return service_type, [{'check': 'All', 'status': 'SKIP', 'details': f"Skipped: {response['error']}"}]
+    if response['error'] or status >= 400:
+        if response.get('error') in ('max_retries_exceeded', 'circuit_breaker_open'):
             service_type = 'N/A'
-            error_detail = "Service unreachable (timeout after retries)"
+            detail = 'Service unreachable (timeout after retries)'
         else:
-            error_detail = response["error"] or f"HTTP {status}"
-        return service_type, [{
-            "check": "Reachability",
-            "status": "FAIL",
-            "details": error_detail,
-        }]
-
-    # For Backend services, only check Reachability
+            detail = response['error'] or f'HTTP {status}'
+        return service_type, [{'check': 'Reachability', 'status': 'FAIL', 'details': detail}]
     if service_type == 'Backend':
-        return service_type, [{
-            "check": "Reachability",
-            "status": "PASS",
-            "details": f"HTTP {status}",
-        }]
+        return service_type, [{'check': 'Reachability', 'status': 'PASS', 'details': f'HTTP {status}'}]
 
-    # For Frontend services, run full checks
     content_checks = await render_and_check_page(renderer, endpoint_url, http_client)
     bot_protection = bot_protection_from_results(content_checks)
     if bot_protection:
         return service_type, make_bot_protection_results(bot_protection)
     return service_type, [
-        {"check": "Reachability", "status": "PASS", "details": f"HTTP {status}"},
+        {'check': 'Reachability', 'status': 'PASS', 'details': f'HTTP {status}'},
         *content_checks,
     ]
 
 
-async def main_async(data: List[Dict[str, Any]], backend: Any = None) -> dict:
-    """Process all services: run QoS checks and update backend. Returns structured report."""
-    missing_id_entries = []
-    duplicate_entries = []
-    qos_entries = []
-    other_errors = []
+async def run_qos_checks(data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    targets = [(item, endpoint) for item in data if item for endpoint in split_endpoints(item.get('endpoint'))]
+    if not targets:
+        logger.warning('No service endpoints were available for QoS checks')
+        return []
 
+    http_cfg = app_config['http']
+    batch_size = app_config['runner']['batch_size']
+    results = []
+    logger.info('Starting QoS checks for %d endpoints in batches of %d', len(targets), batch_size)
     async with ResilientHttpClient(
-        requests_per_second=app_config["http"]["requests_per_second"],
-        max_concurrent=app_config["http"]["max_concurrent"],
-        timeout_seconds=app_config["http"]["timeout_seconds"],
-        max_retries=app_config["http"]["max_retries"],
+        requests_per_second=http_cfg['requests_per_second'],
+        max_concurrent=http_cfg['max_concurrent'],
+        timeout_seconds=http_cfg['timeout_seconds'],
+        max_retries=http_cfg['max_retries'],
+        verify_tls=http_cfg['verify_tls'],
+        max_response_bytes=http_cfg['max_response_bytes'],
     ) as http_client, PlaywrightPageRenderer(
-        timeout_seconds=app_config["http"]["timeout_seconds"],
-        max_concurrent=app_config["http"]["max_concurrent"],
+        timeout_seconds=http_cfg['timeout_seconds'],
+        max_concurrent=http_cfg['max_concurrent'],
+        verify_tls=http_cfg['verify_tls'],
     ) as renderer:
-        for i in data:
-            try:
-                if i is None:
-                    continue
-
-                if i.get('endpoint'):
-                    service_type, checks = await run_all_checks(
-                        i['endpoint'],
-                        http_client,
-                        renderer,
-                    )
-                    qos_entries.append({
-                        'redmine_id': i.get('id', ''),
-                        'name': i.get('name', ''),
-                        'endpoint': i.get('endpoint', ''),
-                        'service_type': service_type,
-                        'project': i.get('project', ''),
-                        'namespace': i.get('namespace', ''),
-                        'users_short': i.get('users_short', ''),
-                        'checks': checks,
-                    })
-
-                if not args.readOnly and backend is not None:
-                    record = backend.findRecord(i)
-                    update_data = {k: v for k, v in i.items() if k not in ('users_short', 'namespace')}
-                    record.update(update_data)
-
-            except RecordNotFound:
-                missing_id_entries.append({
-                    'project': i.get('project', ''),
-                    'users_short': i.get('users_short', ''),
-                    'namespace': i.get('namespace', ''),
-                    'name': i.get('name', ''),
-                    'endpoint': i.get('endpoint', ''),
-                })
-                logging.error('[%s] Missing Redmine ID for %s in project %s namespace %s',
-                    i.get('server'), i.get('name'), i.get('project'), i.get('namespace'))
-
-            except RecordDuplicated as e:
-                duplicate_entries.append({
-                    'redmine_id': str(e.id),
-                    'project': i.get('project', ''),
-                    'users_short': i.get('users_short', ''),
-                    'namespace_1': i.get('namespace', ''),
-                    'name_1': i.get('name', ''),
-                    'endpoint_1': i.get('endpoint', ''),
-                    'name_2': e.oldData.get('name', ''),
-                })
-                logging.error('[%s] Duplicate Redmine ID #%s: %s and %s',
-                    i.get('server'), e.id, i.get('name', ''), e.oldData.get('name', ''))
-
-            except RecordError as e:
-                other_errors.append(str(e))
-                logging.error('[%s] %s', i.get('server'), str(e))
-
-            except Exception:
-                other_errors.append(traceback.format_exc())
-                logging.error('[%s] %s', i.get('server'), traceback.format_exc())
-
-    return {
-        'missing_id': missing_id_entries,
-        'duplicates': duplicate_entries,
-        'qos': qos_entries,
-        'other_errors': other_errors,
-    }
-
-
-if not args.readOnly:
-    # Use config URL if no command-line URL provided
-    redmine_url = args.redmineUrl or app_config.get("redmine", {}).get("url")
-    if not redmine_url:
-        raise Exception("Redmine URL must be provided either via --redmineUrl or in config.yaml")
-    
-    # Prefer API key authentication; fall back to Basic Auth if no key is provided
-    redmine_auth = (args.redmineUser, args.redminePswd) if (args.redmineUser and args.redminePswd) else None
-    backend = Redmine(
-        redmine_url,
-        auth=redmine_auth,
-        api_key=args.redmineApiKey,
-        logIssueId=args.redmineLogIssueId
-    )
-    backend.begin()
-    logging.info('Backend initialization successful')
-else:
-    backend = None
-
-procServers: List[str] = []
-report = None
-try:
-    data: List[Dict[str, Any]] = []
-    if args.rancher:
-        try:
-            r = Rancher(
-                args.rancherUrl,
-                args.rancherToken,
-                args.rancherProject,
-                args.rancherSkipProjects,
-                args.rancherSkipClusters,
-                args.rancherSkipTypes,
+        for offset in range(0, len(targets), batch_size):
+            batch = targets[offset:offset + batch_size]
+            batch_number = offset // batch_size + 1
+            logger.info('QoS batch %d: checking %d endpoints', batch_number, len(batch))
+            checks = await asyncio.gather(
+                *(run_all_checks(endpoint, http_client, renderer) for _, endpoint in batch),
+                return_exceptions=True,
             )
-            data += r.harvest()
-            procServers += r.getClusters()
-        except Exception:
-            logging.error('[%s] %s', args.rancherUrl, traceback.format_exc())
+            for (item, endpoint), outcome in zip(batch, checks):
+                if isinstance(outcome, Exception):
+                    logger.error('QoS check failed for %s (%s): %s', item.get('name'), endpoint, outcome)
+                    service_type = 'N/A'
+                    check_results = [{'check': 'Service Execution', 'status': 'ERROR', 'details': f'{type(outcome).__name__}: {outcome}'}]
+                else:
+                    service_type, check_results = outcome
+                    statuses = ', '.join(f"{check['check']}={check['status']}" for check in check_results)
+                    logger.info('QoS result %s (%s): %s', item.get('name'), endpoint, statuses)
+                results.append({
+                    'redmine_id': item.get('id', ''),
+                    'name': item.get('name', ''),
+                    'endpoint': endpoint,
+                    'service_type': service_type,
+                    'project': item.get('project', ''),
+                    'namespace': item.get('namespace', ''),
+                    'users_short': item.get('users_short', ''),
+                    'checks': check_results,
+                })
+            if offset + batch_size < len(targets) and app_config['runner']['batch_delay']:
+                await asyncio.sleep(app_config['runner']['batch_delay'])
+    logger.info('QoS checks completed for %d endpoints', len(results))
+    return results
 
-    if args.readOnly:
-        logging.info('Listing harvested data')
-    else:
-        logging.info('Updating backend with the gathered data')
 
-    report = asyncio.run(main_async(data, backend))
+def update_service_issues(data: List[Dict[str, Any]], backend: Redmine, report: Dict[str, Any]):
+    seen_ids = {}
+    total = len([item for item in data if item])
+    logger.info('Starting Redmine synchronization for %d services', total)
+    for index, item in enumerate((item for item in data if item), start=1):
+        issue_id = item.get('id')
+        identity = f"{item.get('server', '')}@{item.get('name', '')}"
+        logger.info('Redmine service %d/%d: %s (issue %s)', index, total, identity, issue_id or 'missing')
+        if issue_id and issue_id in seen_ids and seen_ids[issue_id] != identity:
+            report['duplicates'].append({
+                'redmine_id': str(issue_id),
+                'project': item.get('project', ''),
+                'users_short': item.get('users_short', ''),
+                'namespace_1': item.get('namespace', ''),
+                'name_1': item.get('name', ''),
+                'endpoint_1': item.get('endpoint', ''),
+                'name_2': seen_ids[issue_id],
+            })
+            logger.error('Duplicate Redmine issue #%s is assigned to %s and %s', issue_id, seen_ids[issue_id], identity)
+            continue
+        if issue_id:
+            seen_ids[issue_id] = identity
+        try:
+            record = backend.findRecord(item)
+            update_data = {key: value for key, value in item.items() if key not in ('users_short', 'namespace')}
+            record.update(update_data)
+        except RecordNotFound:
+            report['missing_id'].append({
+                'project': item.get('project', ''),
+                'users_short': item.get('users_short', ''),
+                'namespace': item.get('namespace', ''),
+                'name': item.get('name', ''),
+                'endpoint': item.get('endpoint', ''),
+            })
+            logger.error('Missing Redmine ID for %s', identity)
+        except RecordDuplicated as exc:
+            report['duplicates'].append({
+                'redmine_id': str(exc.id),
+                'project': item.get('project', ''),
+                'users_short': item.get('users_short', ''),
+                'namespace_1': item.get('namespace', ''),
+                'name_1': item.get('name', ''),
+                'endpoint_1': item.get('endpoint', ''),
+                'name_2': exc.oldData.get('name', ''),
+            })
+            logger.error('Duplicate Redmine issue #%s for %s', exc.id, identity)
+        except Exception as exc:
+            report['other_errors'].append(f'{identity}: {type(exc).__name__}: {exc}')
+            logger.exception('Redmine synchronization failed for %s', identity)
+    logger.info('Redmine service synchronization phase completed')
 
-    if args.readOnly:
-        for i in data:
-            logging.info(json.dumps(i))
-except Exception:
-    logging.error(traceback.format_exc())
-finally:
-    if not args.readOnly and backend is not None:
-        with open(logPath, encoding='utf-8') as fd:
-            backend.end(fd.read(), procServers, report=report)
-    os.unlink(logPath)
+
+def make_backend(args) -> Redmine:
+    redmine_url = args.redmineUrl or app_config['redmine']['url']
+    if not redmine_url:
+        raise ValueError('Redmine URL must be configured')
+    auth = (args.redmineUser, args.redminePswd) if args.redmineUser and args.redminePswd else None
+    cfg = app_config['redmine']
+    return Redmine(
+        redmine_url,
+        auth=auth,
+        api_key=args.redmineApiKey,
+        logIssueId=args.redmineLogIssueId,
+        request_interval=cfg['request_interval_seconds'],
+        timeout=cfg['timeout_seconds'],
+        max_retries=cfg['max_retries'],
+        max_description_bytes=cfg['max_description_bytes'],
+    )
+
+
+def run(args) -> int:
+    backend = None
+    report = {'missing_id': [], 'duplicates': [], 'qos': [], 'other_errors': []}
+    try:
+        if not args.rancher:
+            raise ValueError('No discovery source selected; pass --rancher')
+        if not args.readOnly:
+            backend = make_backend(args)
+            backend.ensureNotificationsEnabled()
+        logger.info('Starting Rancher discovery from %s', args.rancherUrl)
+        rancher = Rancher(args.rancherUrl, args.rancherToken, args.rancherProject, args.rancherSkipProjects, args.rancherSkipClusters, args.rancherSkipTypes)
+        data = rancher.harvest()
+        if not data:
+            raise RuntimeError('Rancher discovery returned no service workloads; refusing to publish an empty success report')
+        report['qos'] = asyncio.run(run_qos_checks(data))
+
+        if args.readOnly:
+            logger.info('Read-only run completed; no Redmine issues were modified')
+            for item in data:
+                logger.info(
+                    'Discovered service %s: issue=%s endpoints=%s project=%s namespace=%s',
+                    item.get('name'),
+                    item.get('id') or 'missing',
+                    ', '.join(split_endpoints(item.get('endpoint'))),
+                    item.get('project'),
+                    item.get('namespace'),
+                )
+            return 0
+
+        try:
+            backend.begin()
+            update_service_issues(data, backend, report)
+        finally:
+            backend.restoreNotifications()
+
+        if not backend.saveStructuredReport(report):
+            return 1
+        logger.info('Run completed successfully')
+        return 0
+    except Exception as exc:
+        logger.exception('QoS synchronization failed')
+        if backend is not None:
+            try:
+                backend.restoreNotifications()
+            except Exception:
+                logger.critical('Unable to restore Redmine email notifications; manual intervention is required', exc_info=True)
+                return 1
+            report['other_errors'].append(f'Fatal run error: {type(exc).__name__}: {exc}')
+            try:
+                backend.saveStructuredReport(report)
+            except Exception:
+                logger.exception('Unable to publish the fatal-run summary to Redmine')
+        return 1
+
+
+def main():
+    args = parse_args()
+    configure_logging(args.verbose)
+    install_signal_handlers()
+    return run(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

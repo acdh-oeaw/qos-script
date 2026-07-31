@@ -12,10 +12,20 @@ class BotProtectionDetectionTests(unittest.TestCase):
             headers={
                 "Server": "cloudflare",
                 "CF-Ray": "123456789-VIE",
-            }
+            },
+            status_code=403,
         )
 
         self.assertEqual(provider, "Cloudflare")
+
+    def test_does_not_treat_normal_cloudflare_cdn_response_as_challenge(self):
+        provider = detect_bot_protection(
+            html='<html><body>Application</body></html>',
+            headers={'Server': 'cloudflare', 'CF-Ray': '123456789-VIE'},
+            status_code=200,
+        )
+
+        self.assertIsNone(provider)
 
     def test_detects_anubis_from_source_markers(self):
         provider = detect_bot_protection(

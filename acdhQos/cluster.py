@@ -1,13 +1,9 @@
-import docker
-import json
 import logging
-import os
 import re
 import requests
-import traceback
-import yaml
+from urllib.parse import urljoin
 
-from acdhQos.interface import *
+from acdhQos.interface import ICluster
 
 class Rancher(ICluster):
 
@@ -20,6 +16,8 @@ class Rancher(ICluster):
     clusters = None
 
     def __init__(self, apiBase, token, project=None, skipProjects=None, skipClusters=None, skipTypes=None):
+        if not token:
+            raise ValueError('Rancher token is required')
         self.base_url = apiBase.rstrip('/')
         self.apiBase = self.base_url
         self.project = project
@@ -35,12 +33,12 @@ class Rancher(ICluster):
             'Accept': 'application/json',
             'User-Agent': 'ACDH-QoS-Rancher/1.0',
         })
+        self._project_users = {}
 
         try:
-            resp = self.session.get(f'{self.base_url}/clusters', timeout=30)
-            resp.raise_for_status()  # Ensure the request was successful
+            clusters = self._get_collection(f'{self.base_url}/clusters')
         except requests.exceptions.HTTPError as e:
-            status = resp.status_code if resp is not None else 'unknown'
+            status = e.response.status_code if e.response is not None else 'unknown'
             if status in (401, 403):
                 raise Exception(
                     f'Failed to authenticate with Rancher at {self.base_url}. '
@@ -50,7 +48,6 @@ class Rancher(ICluster):
         except requests.RequestException as e:
             raise Exception(f'Failed to connect to Rancher at {self.base_url}/clusters: {e}') from e
 
-        clusters = resp.json().get('data', [])
         if self.skipClusters:
             clusters = [cluster for cluster in clusters if cluster['id'] not in self.skipClusters]
         self.clusters = {x['id']: x['name'] for x in clusters}
@@ -58,55 +55,75 @@ class Rancher(ICluster):
     def getClusters(self):
         return self.clusters.values()
 
+    def _get_collection(self, url):
+        """Fetch every page from a Rancher collection endpoint."""
+        items = []
+        next_url = url
+        while next_url:
+            resp = self.session.get(next_url, timeout=30)
+            resp.raise_for_status()
+            payload = resp.json()
+            items.extend(payload.get('data', []))
+            next_link = payload.get('pagination', {}).get('next')
+            next_url = urljoin(self.base_url + '/', next_link) if next_link else None
+        return items
+
+    def _users_for_project(self, project):
+        project_id = project['id']
+        if project_id in self._project_users:
+            return self._project_users[project_id]
+
+        bindings = self._get_collection(
+            f'{self.base_url}/project/{project_id}/projectRoleTemplateBindings'
+        )
+        users_detailed = []
+        users_names = []
+        for user in bindings:
+            user_principal_id = user.get('userPrincipalId')
+            if not user_principal_id or str(user_principal_id).startswith('local://'):
+                continue
+            username = re.sub('.*CN=([^,]*),OU=.*', '\\1', user_principal_id.replace('\\,', ''))
+            if not username:
+                continue
+            users_detailed.append(username + ' (' + user['userId'] + '): ' + user['roleTemplateId'])
+            users_names.append(username)
+
+        result = (
+            '\n'.join(sorted(set(users_detailed))),
+            ', '.join(sorted(set(users_names))),
+        )
+        self._project_users[project_id] = result
+        return result
+
     def harvest(self):
         data = []
-        try:
-            resp = self.session.get(f'{self.base_url}/projects', timeout=30)
-            resp.raise_for_status()
-            projects = resp.json().get('data', [])
-            logging.info(f"Found {len(projects)} projects")
+        projects = self._get_collection(f'{self.base_url}/projects')
+        logging.info('Rancher discovery found %d projects', len(projects))
 
-            for project in projects:
-                logging.info(f"Checking project {project['name']}")
-                if (self.project is not None and project['name'] != self.project) or project['name'] in self.skipProjects:
-                    logging.info(f"Skipping project {project['name']} due to project filter")
+        for project in projects:
+            if (self.project is not None and project['name'] != self.project) or project['name'] in self.skipProjects:
+                logging.info('Skipping Rancher project %s due to project filters', project['name'])
+                continue
+
+            logging.info('Harvesting Rancher project %s', project['name'])
+            workloads = self._get_collection(f'{self.base_url}/project/{project["id"]}/workloads')
+            ingresses = self._get_collection(f'{self.base_url}/project/{project["id"]}/ingresses')
+            logging.info('Project %s contains %d workloads and %d ingresses', project['name'], len(workloads), len(ingresses))
+
+            for workload in workloads:
+                if workload['type'] in self.skipTypes:
+                    logging.debug('Skipping workload %s due to type filter', workload['name'])
                     continue
-                try:
-                    logging.info(f"Processing project {project['name']}")
-                    resp = self.session.get(f'{self.base_url}/project/{project["id"]}/workloads', timeout=30)
-                    resp.raise_for_status()
-                    workloads = resp.json().get('data', [])
-                    logging.info(f"Found {len(workloads)} workloads in project {project['name']}")
-                    logging.debug("Workloads: %s", workloads)
+                has_ingress = any(workload['name'] in ingress.get('name', '') for ingress in ingresses)
+                if not has_ingress:
+                    logging.debug('Skipping workload %s because no matching ingress was found', workload['name'])
+                    continue
+                item = self.processWorkload(workload, project, ingresses)
+                if item is not None:
+                    data.append(item)
 
-                    # Fetch ingresses for the project
-                    ingresses_resp = self.session.get(f'{self.base_url}/project/{project["id"]}/ingresses', timeout=30)
-                    ingresses_resp.raise_for_status()
-                    ingresses = ingresses_resp.json().get('data', [])
-                    logging.info(f"Found {len(ingresses)} ingresses in project {project['name']}")
-                    logging.debug("Ingresses: %s", ingresses)
-
-                    for workload in workloads:
-                        if workload['type'] in self.skipTypes:
-                            logging.info(f"Skipping workload {workload['name']} due to type filter")
-                            continue
-
-                        # Check if the workload has an associated ingress
-                        has_ingress = any(
-                            workload['name'] in ingress['name'] for ingress in ingresses
-                        )
-                        logging.debug("Workload %s has ingress: %s", workload['name'], has_ingress)
-
-                        if has_ingress:
-                            logging.info(f"Processing workload {workload['name']}")
-                            data.append(self.processWorkload(workload, project, ingresses))
-                        else:
-                            logging.info(f"Skipping workload {workload['name']} (no ingress)")
-                except Exception as e:
-                    logging.error(f"Error processing project {project['name']}: {traceback.format_exc()}")
-        except Exception as e:
-            logging.error(f"Failed to fetch projects: {traceback.format_exc()}")
-        return data if data else []
+        logging.info('Rancher harvest completed with %d service workloads', len(data))
+        return data
 
     def processWorkload(self, cfg, pcfg, ingresses=None):
         name = cfg['name']
@@ -125,9 +142,6 @@ class Rancher(ICluster):
                     redmineId = self.getLabel(ingress, 'ID')
                     if redmineId:
                         break
-
-        images = [i['image'] for i in cfg['containers']]
-        images = '\n'.join(set(images))
 
         endpoint = []
         endpoint_domains = []
@@ -158,7 +172,7 @@ class Rancher(ICluster):
                 endpoint.append(i['protocol'].lower() + '://' + cleaned_hostname)
                 endpoint_domains.append(cleaned_hostname)
 
-        endpoint = '\n'.join(set(endpoint))
+        endpoint = '\n'.join(sorted(set(endpoint)))
 
         if not endpoint:
             if endpoint_domains and all(domain.endswith('acdh-cluster-2.arz.oeaw.ac.at') for domain in endpoint_domains):
@@ -167,29 +181,13 @@ class Rancher(ICluster):
             logging.info(f"Skipping workload {name} because it has no ingress/endpoint")
             return None
 
-        techStack = '\n'.join([i['image'] for i in cfg['containers']])
+        techStack = '\n'.join(sorted({i['image'] for i in cfg['containers']}))
 
         inContainerApps = self.getAnnotation(cfg, 'InContainerApps')
 
         backendConnection = self.getAnnotation(cfg, 'BackendConnection')
 
-        users_detailed = []
-        users_names = []
-        resp = self.session.get(f'{self.base_url}/project/{pcfg["id"]}/projectRoleTemplateBindings', timeout=30)
-        resp.raise_for_status()
-        for user in resp.json()['data']:
-            user_principal_id = user.get('userPrincipalId')
-            if not user_principal_id or str(user_principal_id).startswith('local://'):
-                continue
-
-            username = re.sub('.*CN=([^,]*),OU=.*', '\\1', user_principal_id.replace('\\,', ''))
-            if not username:
-                continue
-
-            users_detailed.append(username + ' (' + user['userId'] + '): ' + user['roleTemplateId'])
-            users_names.append(username)
-        users = '\n'.join(sorted(set(users_detailed)))
-        users_short = ', '.join(sorted(set(users_names)))
+        users, users_short = self._users_for_project(pcfg)
 
         return {'name': name, 'id': redmineId, 'endpoint': endpoint, 'techStack': techStack, 'inContainerApps': inContainerApps, 'backendConnection': backendConnection, 'users': users, 'users_short': users_short, 'server': server, 'project': pcfg['name'], 'type': type, 'namespace': namespace}
 

@@ -77,6 +77,8 @@ Configuration is centralized in `config.yaml` and loaded by `config.py`.
   - `max_concurrent`: HTTP concurrency limit.
   - `timeout_seconds`: request timeout.
   - `max_retries`: retry count for transient HTTP failures.
+  - `verify_tls`: verify service TLS certificates by default.
+  - `max_response_bytes`: maximum response body read for a QoS check.
 
 - `k8s`
   - `requests_per_second`: rate limit for Kubernetes API calls.
@@ -88,6 +90,9 @@ Configuration is centralized in `config.yaml` and loaded by `config.py`.
 - `redmine`
   - `url`: Redmine base URL (default: `http://redmine.redmine.svc.cluster.local:3000`).
   - `request_interval_seconds`: delay between Redmine backend requests.
+  - `timeout_seconds`: timeout for Redmine requests.
+  - `max_retries`: retries for safe Redmine GET/PUT operations.
+  - `max_description_bytes`: upper bound for the QoS summary description.
 
 ### Environment variable overrides
 
@@ -101,10 +106,16 @@ The following variables can override values from `config.yaml`:
 - `QOS_HTTP_MAX_CONCURRENT`
 - `QOS_HTTP_TIMEOUT_SECONDS`
 - `QOS_HTTP_MAX_RETRIES`
+- `QOS_HTTP_VERIFY_TLS`
+- `QOS_HTTP_MAX_RESPONSE_BYTES`
 - `QOS_K8S_REQUESTS_PER_SECOND`
 - `QOS_BATCH_SIZE`
 - `QOS_BATCH_DELAY`
 - `QOS_REDMINE_REQUEST_INTERVAL_SECONDS`
+- `QOS_REDMINE_URL`
+- `QOS_REDMINE_TIMEOUT_SECONDS`
+- `QOS_REDMINE_MAX_RETRIES`
+- `QOS_REDMINE_MAX_DESCRIPTION_BYTES`
 
 ## Usage
 
@@ -121,16 +132,21 @@ Run the async runner directly:
 python3 qos_runner.py
 ```
 
-Run the deployed Redmine sync script with API key (recommended):
+Run the deployed Redmine sync script. Credentials are read from environment variables so they do not need to appear in the process command line:
 
 ```bash
-python3 scripts/qos-script-update-redmine --rancher --rancherUrl "https://rancher.example/v3" --rancherToken "$RANCHER_TOKEN" --redmineApiKey "$REDMINE_API_KEY"
+export RANCHER_URL="https://rancher.example/v3"
+export RANCHER_TOKEN="..."
+export REDMINE_API_KEY="..."
+export REDMINE_USER="qosScript"
+export REDMINE_PSWD="..."
+python3 scripts/qos-script-update-redmine --rancher
 ```
 
-Or using Basic Auth as fallback:
+Basic Auth can be used for API requests when no API key is configured:
 
 ```bash
-python3 scripts/qos-script-update-redmine --rancher --rancherUrl "https://rancher.example/v3" --rancherToken "$RANCHER_TOKEN" --redminePswd "$REDMINE_PSWD"
+REDMINE_API_KEY= python3 scripts/qos-script-update-redmine --rancher
 ```
 
 Note: The Redmine URL is read from `config.yaml` by default. To override it via command line:
@@ -150,11 +166,11 @@ python3 scripts/qos-script-update-redmine --rancher --readOnly --rancherUrl "htt
 For GitHub Actions or CI deployments, configure these environment variables:
 
 - `RANCHER_TOKEN`: Rancher API token used to harvest service metadata.
-- `REDMINE_API_KEY`: Redmine API key (preferred).
-- `REDMINE_USER`: Redmine username (fallback).
-- `REDMINE_PSWD`: Redmine password (fallback).
+- `REDMINE_API_KEY`: Redmine API key used for REST API requests when present.
+- `REDMINE_USER`: Redmine username used for Basic Auth and notification control.
+- `REDMINE_PSWD`: Redmine password used for Basic Auth and notification control.
 
-If `REDMINE_API_KEY` is set, the script uses token-based authentication. If it is not present, the script falls back to Basic Auth using `REDMINE_USER` and `REDMINE_PSWD`.
+If `REDMINE_API_KEY` is set, the script uses token-based authentication for REST calls. Update mode still requires `REDMINE_USER` and `REDMINE_PSWD` because stock Redmine has no REST parameter for suppressing mail on individual issue updates.
 
 ## Redmine authentication
 
@@ -164,6 +180,24 @@ Redmine integration supports two authentication methods:
 2. **Basic Auth (fallback)**: Use `--redmineUser` and `--redminePswd` (or `$REDMINE_PSWD`) if no API key is provided.
 
 Authentication priority is: API Key first, then Basic Auth. If an API key is available, it will be used automatically.
+
+### Email notification sequence
+
+To avoid one email per synchronized service, the update script uses this sequence:
+
+1. Run Rancher discovery and QoS checks while Redmine notification settings remain unchanged.
+2. Disable issue-update email notifications.
+3. Update all service issues.
+4. Restore issue-update email notifications in a `finally` block.
+5. Update the QoS summary issue once, producing the single notification-enabled email.
+
+If notification suppression cannot be confirmed, service updates are aborted. The final summary PUT is deliberately not retried because retrying an ambiguously completed request could produce duplicate emails.
+
+At startup, the script also confirms that notifications are enabled, repairing stale state from an earlier interrupted run. SIGTERM and SIGINT are converted into controlled shutdowns so Kubernetes termination executes the restoration block. A SIGKILL or node failure cannot be made transactional without Redmine-side notification-suppression support.
+
+### Pod logs
+
+Logs are streamed to stdout with timestamps and include discovery counts, project progress, QoS batches, per-endpoint results, Redmine update progress, notification state changes, and final status. `--verbose` adds safe diagnostic details but does not dump raw Rancher workload or ingress objects.
 
 ## Legacy restore helper
 
@@ -203,6 +237,3 @@ python3 scripts/qos-script-restore-from-redmine --redmineUrl https://custom-redm
 
 The repository also contains GitHub Actions and deployment configuration, typically deploying the update script in a CronJob.
 The deployment uses the Redmine sync wrapper `scripts/qos-script-update-redmine` and runtime secrets like `REDMINE_PSWD` and `RANCHER_TOKEN`.
-
-
-

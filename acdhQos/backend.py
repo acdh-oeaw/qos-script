@@ -7,8 +7,7 @@ import urllib
 import requests
 from requests.exceptions import RequestException
 
-from acdhQos.interface import *
-from acdhQos.redmine_helpers import format_container_description_textile
+from acdhQos.interface import IBackend, IRecord
 
 
 class RecordNotFound(Exception):
@@ -49,7 +48,7 @@ class Redmine(IBackend):
     session = None
     api_key = None
 
-    def __init__(self, baseUrl, auth=None, api_key=None, logIssueId=None, defTrackerId=7, defProjectId=164, defStatus=1, defPrority=2, inContainerAppCategory=52):
+    def __init__(self, baseUrl, auth=None, api_key=None, logIssueId=None, defTrackerId=7, defProjectId=164, defStatus=1, defPrority=2, inContainerAppCategory=52, request_interval=1.0, timeout=30, max_retries=3, max_description_bytes=60000):
         # Normalize base URL by stripping trailing slash
         self.baseUrl = baseUrl.rstrip('/')
         self.api_key = api_key
@@ -74,31 +73,46 @@ class Redmine(IBackend):
         self.defaultStatus = defStatus
         self.defaultPrority = defPrority
         self.inContainerAppCategory = inContainerAppCategory
-        self._min_interval = 1.0
+        self._min_interval = request_interval
         self._last_request_time = 0.0
+        self._timeout = timeout
+        self._max_retries = max_retries
+        self.maxDescriptionBytes = max_description_bytes
+        self._notifications_disabled = False
 
         # custom fields
         self.customFields = {}
         resp = self._send('get', self.baseUrl + '/custom_fields.json')
         if resp is None or resp.status_code != 200:
             auth_method = 'API key' if api_key else 'Basic Auth'
-            raise Exception(f'Failed to load Redmine custom fields (using {auth_method})')
+            raise RecordError(f'Failed to load Redmine custom fields (using {auth_method})')
         data = resp.json()
         for i in data['custom_fields']:
             self.customFields[i['name']] = i
 
         # environment types
         self.envTypes = {}
-        resp = self._send(
-            'get',
-            self.baseUrl + '/issues.json',
-            data={'cf_' + str(self.customFields['tags']['id']): 'environment type', 'status_id': '*', 'limit': 100},
-        )
-        if resp is None or resp.status_code != 200:
-            raise Exception('Failed to load Redmine environment types')
-        data = resp.json()
-        for i in data['issues']:
-            self.envTypes[i['subject'].lower().split(' ')[0]] = i['id']
+        offset = 0
+        while True:
+            resp = self._send(
+                'get',
+                self.baseUrl + '/issues.json',
+                params={
+                    'cf_' + str(self.customFields['tags']['id']): 'environment type',
+                    'status_id': '*',
+                    'limit': 100,
+                    'offset': offset,
+                },
+            )
+            if resp is None or resp.status_code != 200:
+                raise RecordError('Failed to load Redmine environment types')
+            data = resp.json()
+            issues = data.get('issues', [])
+            for issue in issues:
+                self.envTypes[issue['subject'].lower().split(' ')[0]] = issue['id']
+            offset += len(issues)
+            if not issues or offset >= data.get('total_count', offset):
+                break
 
     def _throttle(self):
         now = time.monotonic()
@@ -107,32 +121,64 @@ class Redmine(IBackend):
             time.sleep(self._min_interval - elapsed)
         self._last_request_time = time.monotonic()
 
-    def _send(self, method, url, **kwargs):
-        self._throttle()
-        try:
-            resp = getattr(self.session, method)(url, **kwargs)
-        except RequestException as e:
-            logging.error(f'[Redmine] {method.upper()} {url} failed: {e}')
-            return None
-        except Exception as e:
-            logging.error(f'[Redmine] unexpected error for {method.upper()} {url}: {e}')
-            return None
+    def _send(self, method, url, retry=True, **kwargs):
+        kwargs.setdefault('timeout', self._timeout)
+        retryable_method = retry and method.lower() in ('get', 'put')
+        for attempt in range(self._max_retries + 1):
+            self._throttle()
+            try:
+                resp = getattr(self.session, method)(url, **kwargs)
+            except RequestException as e:
+                logging.warning('[Redmine] %s %s failed (attempt %d/%d): %s', method.upper(), url, attempt + 1, self._max_retries + 1, e)
+                if retryable_method and attempt < self._max_retries:
+                    time.sleep(min(2 ** attempt, 30))
+                    continue
+                return None
+            except Exception as e:
+                logging.error('[Redmine] unexpected error for %s %s: %s', method.upper(), url, e)
+                return None
 
-        if resp.status_code >= 500:
-            logging.warning(f'[Redmine] {method.upper()} {url} returned {resp.status_code}')
-
-        return resp
+            if resp.status_code == 429 or resp.status_code >= 500:
+                logging.warning('[Redmine] %s %s returned %s (attempt %d/%d)', method.upper(), url, resp.status_code, attempt + 1, self._max_retries + 1)
+                if retryable_method and attempt < self._max_retries:
+                    try:
+                        wait = int(resp.headers.get('Retry-After', 2 ** attempt))
+                    except (AttributeError, TypeError, ValueError):
+                        wait = 2 ** attempt
+                    time.sleep(max(0, min(wait, 30)))
+                    continue
+            return resp
+        return None
 
     def begin(self):
-        self.setupNotifications(False)
+        logging.info('Disabling Redmine issue-update emails for service synchronization')
+        try:
+            self.setupNotifications(False)
+        except Exception:
+            logging.exception('Unable to confirm Redmine notification suppression; restoring notifications defensively')
+            self.setupNotifications(True)
+            raise
+        self._notifications_disabled = True
+
+    def ensureNotificationsEnabled(self):
+        logging.info('Confirming Redmine issue-update email notifications are enabled')
+        self.setupNotifications(True)
+        self._notifications_disabled = False
         
     def end(self, log, procServers, report=None):
-        self.setupNotifications(True)
+        self.restoreNotifications()
         if self.logIssueId is not None:
             if report:
                 self.saveStructuredReport(report)
             else:
                 self.saveLog(log, procServers)
+
+    def restoreNotifications(self):
+        if not self._notifications_disabled:
+            return
+        logging.info('Re-enabling Redmine issue-update emails before publishing the QoS summary')
+        self.setupNotifications(True)
+        self._notifications_disabled = False
 
     def _sanitize_cell(self, value):
         """Remove characters that break Textile table formatting."""
@@ -226,8 +272,6 @@ class Redmine(IBackend):
         for entry in log:
             if len(entry) < 3:
                 continue
-            severity = entry[0] if len(entry) > 0 else ''
-            server = entry[1] if len(entry) > 1 else ''
             message = entry[2] if len(entry) > 2 else ''
             
             if 'not found' in message.lower() and 'backend record' in message.lower():
@@ -299,7 +343,7 @@ class Redmine(IBackend):
         if not desc:
             desc = 'No issues found.'
         
-        desc = str(desc)
+        desc = self._limit_description_size(self._redmine_safe_text(str(desc)))
         data = {'issue': {
             'description': desc,
             'due_date': str(datetime.date.today())
@@ -469,12 +513,17 @@ class Redmine(IBackend):
         resp = self._send(
             'put',
             '%s/issues/%d.json' % (self.baseUrl, self.logIssueId),
-            json=data
+            json=data,
+            retry=False,
         )
         if resp is None:
             logging.error('Log issue update failed: No response')
+            return False
         elif resp.status_code not in (200, 204):
             logging.error('Log issue update failed: %d %s', resp.status_code, resp.text)
+            return False
+        logging.info('QoS summary issue #%s updated; this is the single notification-enabled update', self.logIssueId)
+        return True
 
     def parseLog(self, log):
         log = log.strip()[1:].split('\n#')
@@ -494,8 +543,8 @@ class Redmine(IBackend):
             'subject': 'Automatically created service issue for %s@%s' % (data['name'], data['server']),
             'tracker_id': self.defaultTrackerId,
             'project_id': self.defaultProjectId,
-            'status': self.defaultStatus,
-            'priority': self.defaultPrority,
+            'status_id': self.defaultStatus,
+            'priority_id': self.defaultPrority,
             'custom_fields': [
                 {'id': self.customFields['server']['id'], 'value': data['server']}
             ]
@@ -512,24 +561,27 @@ class Redmine(IBackend):
         return record
 
     def findRecord(self, data) -> IRecord:
+        if not data.get('id'):
+            raise RecordNotFound()
         url = '%s/issues/%s.json' % (self.baseUrl, str(data['id']))
         resp = self._send('get', url)
-        if resp is None or resp.status_code == 404:
+        if resp is None:
+            raise RecordError('Unable to fetch Redmine issue %s' % data['id'])
+        if resp.status_code == 404:
             raise RecordNotFound()
         if resp.status_code != 200:
-            raise RecordNotFound(str(resp.status_code) + ' ' + resp.text + ' (ID ' + str(id) + ')')
+            raise RecordError(str(resp.status_code) + ' ' + resp.text + ' (ID ' + str(data['id']) + ')')
         return RedmineRecord(url, self, resp.json()['issue'])
 
     def setupNotifications(self, on):
         resp = self._send('get', self.baseUrl + '/login')
         if resp is None or resp.status_code != 200:
-            logging.error('[Redmine] Unable to load login page for notification setup')
-            return
+            raise RecordError('[Redmine] Unable to load login page for notification setup')
 
         loginForm = resp.text.replace('\n', '')
         authToken = re.sub('.*input type="hidden" name="authenticity_token" value="([^"]*)".*', '\\1', loginForm)
         if not self.username or not self.password:
-            raise Exception(
+            raise RecordError(
                 'Redmine username and password are required for notification setup. API key authentication is used for API calls, but login/notification setup still requires username/password.'
             )
         if authToken != loginForm:
@@ -540,13 +592,11 @@ class Redmine(IBackend):
                 data={'authenticity_token': authToken, 'username': self.username, 'password': self.password},
             )
             if resp is None or resp.status_code != 200:
-                logging.error('[Redmine] Login failed during notification setup')
-                return
+                raise RecordError('[Redmine] Login failed during notification setup')
 
         resp = self._send('get', self.baseUrl + '/settings?tab=notifications', cookies=resp.cookies)
         if resp is None or resp.status_code != 200:
-            logging.error('[Redmine] Unable to load notification settings page')
-            return
+            raise RecordError('[Redmine] Unable to load notification settings page')
 
         form = re.sub('</form>.*', '', re.sub('^.*<form action="/settings/edit[?]tab=notifications"[^>]*>', '', resp.text.replace('\n', '')))
 
@@ -577,7 +627,7 @@ class Redmine(IBackend):
             data=data,
         )
         if resp is None or resp.status_code != 200:
-            logging.error(f'setting up Redmine notifications failed with {resp.status_code if resp else "no response"}')
+            raise RecordError(f'setting up Redmine notifications failed with {resp.status_code if resp else "no response"}')
 
 class RedmineRecord(IRecord):
 
@@ -608,7 +658,9 @@ class RedmineRecord(IRecord):
         # same Redmine issue can't be updated with different services within the same day
         #   (as this indicates many services might use same Redmine issue)
         if self.data is None:
-            resp = self.redmine.session.get(self.url)
+            resp = self.redmine._send('get', self.url)
+            if resp is None or resp.status_code != 200:
+                raise RecordError('Unable to load Redmine issue %d before update' % self.id)
             self.data = resp.json()['issue']
         lastUpdate = [i['value'] for i in self.data['custom_fields'] if i['name'] == 'qos_update_date']
         if len(lastUpdate) > 0 and lastUpdate[0] == str(datetime.date.today()) and 'server' in newData and 'name' in newData:
@@ -643,10 +695,39 @@ class RedmineRecord(IRecord):
                 else:
                     reqData[key] = value
  
-        resp = self.redmine.session.put(self.url, json={'issue': reqData})
-        if resp.status_code != 200 and resp.status_code != 204:
+        def normalized(value):
+            if isinstance(value, list):
+                return sorted(str(item) for item in value)
+            return '' if value is None else str(value)
+
+        current_fields = {
+            field['name']: field.get('value')
+            for field in self.data.get('custom_fields', [])
+        }
+        field_names_by_id = {
+            str(field['id']): name
+            for name, field in self.redmine.customFields.items()
+        }
+        changed = any(
+            normalized(current_fields.get(field_names_by_id.get(str(item['id']), ''))) != normalized(item['value'])
+            for item in reqData['custom_fields']
+        ) or any(
+            normalized(self.data.get(key)) != normalized(value)
+            for key, value in reqData.items()
+            if key != 'custom_fields'
+        )
+
+        if changed:
+            resp = self.redmine._send('put', self.url, json={'issue': reqData})
+        else:
+            resp = None
+            logging.info('[Redmine] Issue #%d is unchanged; skipping update', self.id)
+
+        if changed and (resp is None or resp.status_code not in (200, 204)):
             logging.debug(json.dumps({'issue': reqData}))
-            raise RecordError('Redmine issue %d update failed with code %d and response "%s"' % (int(self.id), resp.status_code, resp.text))
+            raise RecordError('Redmine issue %d update failed with %s' % (int(self.id), 'no response' if resp is None else 'code %d and response "%s"' % (resp.status_code, resp.text)))
+        if changed:
+            logging.info('[Redmine] Updated service issue #%d with email notifications suppressed', self.id)
         
         if 'envType' in newData:
             envType = newData['envType'].lower()
@@ -656,9 +737,15 @@ class RedmineRecord(IRecord):
                 logging.error('[%s] Redmine issue %d has unknown environment type %s' % (newData['server'], self.id, envType))
 
         for i in relations:
-            resp = self.redmine.session.post(self.url.replace('.json', '/relations.json'), json={'relation': {'issue_to_id': i['id'], 'relation_type': i['type']}})
-            if resp.status_code == 422 and 'Related issue has already been taken' != resp.json()['errors'][0]:
-                logging.error('[%s] Redmine issue %d->%d relation creation failed with message "%s"' % (newData['server'], int(self.id), int(i['id']), resp.json()['errors'][0]))
+            resp = self.redmine._send('post', self.url.replace('.json', '/relations.json'), json={'relation': {'issue_to_id': i['id'], 'relation_type': i['type']}})
+            if resp is None:
+                logging.error('[%s] Redmine issue %d->%d relation creation failed: no response', newData.get('server'), self.id, int(i['id']))
+                continue
+            errors = resp.json().get('errors', []) if resp.status_code == 422 else []
+            if resp.status_code == 422 and errors and errors[0] == 'Related issue has already been taken':
+                continue
+            if resp.status_code not in (200, 201, 204):
+                logging.error('[%s] Redmine issue %d->%d relation creation failed with code %d: %s', newData.get('server'), self.id, int(i['id']), resp.status_code, resp.text)
 
     def getCustomField(self, data, field):
         if field in RedmineRecord.mapping:
