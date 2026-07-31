@@ -129,6 +129,37 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.assertIn('demo-service', description)
         self.assertIn('Missing Redmine ID', description)
 
+    def test_omits_qos_rows_for_review_like_domains(self):
+        report = {
+            'qos': [
+                {
+                    'redmine_id': '791',
+                    'name': 'review-service',
+                    'endpoint': 'https://review.example.invalid',
+                    'service_type': 'Service',
+                    'checks': [
+                        {'check': 'Reachability', 'status': 'FAIL', 'details': 'down'},
+                    ],
+                },
+                {
+                    'redmine_id': '792',
+                    'name': 'live-service',
+                    'endpoint': 'https://live.example.invalid',
+                    'service_type': 'Service',
+                    'checks': [
+                        {'check': 'Reachability', 'status': 'FAIL', 'details': 'down'},
+                    ],
+                },
+            ],
+        }
+
+        self.redmine.saveStructuredReport(report)
+
+        description = self.redmine.session.calls[0][1]['issue']['description']
+
+        self.assertNotIn('review-service', description)
+        self.assertIn('live-service', description)
+
     def test_omits_passing_services_and_marks_passed_checks(self):
         report = {
             'qos': [

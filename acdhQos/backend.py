@@ -152,14 +152,26 @@ class Redmine(IBackend):
         return f'#{str(redmine_id)}'
 
     def _is_dev_domain(self, value):
-        """Return True for development hostnames that should be excluded from specific report tables."""
+        """Return True for development-like hostnames that should be excluded from QoS report tables."""
         if not value:
             return False
         if isinstance(value, str):
             text = value.lower()
         else:
             text = str(value).lower()
-        return 'acdh-dev.' in text or 'acdh-ch-dev.' in text
+
+        excluded_markers = (
+            'acdh-dev.',
+            'acdh-ch-dev.',
+            '-dev',
+            'develop',
+            'development',
+            'review',
+            'test',
+            'master',
+            'main',
+        )
+        return any(marker in text for marker in excluded_markers)
 
     def _extract_field(self, text, field_name):
         """Extract a field value from formatted text like '* Name: value'."""
