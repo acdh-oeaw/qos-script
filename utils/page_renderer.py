@@ -23,6 +23,7 @@ class PlaywrightPageRenderer:
         self._playwright = None
         self._browser = None
         self._timeout_error = None
+        self._startup_error = None
         self.verify_tls = verify_tls
 
     async def __aenter__(self):
@@ -34,10 +35,13 @@ class PlaywrightPageRenderer:
         self._playwright = await async_playwright().start()
         try:
             self._browser = await self._playwright.chromium.launch(headless=True)
-        except Exception:
+        except Exception as exc:
+            self._startup_error = exc
+            logger.exception(
+                "Chromium could not be started; frontend content checks will be marked as errors"
+            )
             await self._playwright.stop()
             self._playwright = None
-            raise
         return self
 
     async def __aexit__(self, *args):
@@ -49,6 +53,10 @@ class PlaywrightPageRenderer:
             self._playwright = None
 
     async def render(self, url: str) -> RenderedPage:
+        if self._startup_error is not None:
+            raise RuntimeError(
+                f"Chromium startup failed: {type(self._startup_error).__name__}: {self._startup_error}"
+            ) from self._startup_error
         if not self._browser:
             raise RuntimeError("PlaywrightPageRenderer must be used as an async context manager")
 

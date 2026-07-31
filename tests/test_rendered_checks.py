@@ -3,6 +3,7 @@ import unittest
 from checks.rendered_checks import render_and_check_page, run_checks_on_rendered_page
 from qos_runner import run_checks_for_service
 from utils.page_renderer import RenderedPage
+from utils.page_renderer import PlaywrightPageRenderer
 
 
 class FakeHttpClient:
@@ -32,6 +33,13 @@ class FakeRenderer:
 
 
 class RenderedChecksTests(unittest.IsolatedAsyncioTestCase):
+    async def test_renderer_reports_browser_startup_failure_per_service(self):
+        renderer = PlaywrightPageRenderer()
+        renderer._startup_error = RuntimeError('browser executable missing')
+
+        with self.assertRaisesRegex(RuntimeError, 'Chromium startup failed'):
+            await renderer.render('https://example.invalid')
+
     async def test_checks_use_browser_rendered_dom_and_computed_backgrounds(self):
         rendered_page = RenderedPage(
             html="""
