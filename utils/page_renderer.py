@@ -17,12 +17,13 @@ class RenderedPage:
 class PlaywrightPageRenderer:
     """Reuse one headless Chromium process while isolating service pages."""
 
-    def __init__(self, timeout_seconds: int = 30, max_concurrent: int = 5):
+    def __init__(self, timeout_seconds: int = 30, max_concurrent: int = 5, verify_tls: bool = True):
         self.timeout_ms = timeout_seconds * 1000
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._playwright = None
         self._browser = None
         self._timeout_error = None
+        self.verify_tls = verify_tls
 
     async def __aenter__(self):
         # Import lazily so non-browser unit tests can run before browser setup.
@@ -53,7 +54,7 @@ class PlaywrightPageRenderer:
 
         async with self._semaphore:
             context = await self._browser.new_context(
-                ignore_https_errors=True,
+                ignore_https_errors=not self.verify_tls,
                 user_agent="ACDH-QoS-Check/1.0",
             )
             page = await context.new_page()
@@ -66,7 +67,7 @@ class PlaywrightPageRenderer:
                 try:
                     await page.wait_for_load_state(
                         "networkidle",
-                        timeout=self.timeout_ms,
+                        timeout=min(self.timeout_ms, 5000),
                     )
                 except self._timeout_error:
                     # Some SPAs keep analytics or polling requests open forever.

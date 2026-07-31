@@ -20,6 +20,8 @@ http:
   max_concurrent: 5
   timeout_seconds: 30
   max_retries: 3
+  verify_tls: true
+  max_response_bytes: 5000000
 
 k8s:
   requests_per_second: 5.0
@@ -31,3 +33,6 @@ runner:
 redmine:
   url: "http://redmine-prod.redmine.svc.cluster.local:3000"
   request_interval_seconds: 1.0
+  timeout_seconds: 30
+  max_retries: 3
+  max_description_bytes: 60000

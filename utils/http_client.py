@@ -56,11 +56,15 @@ class ResilientHttpClient:
         max_concurrent: int = 5,
         timeout_seconds: int = 15,
         max_retries: int = 2,
+        verify_tls: bool = True,
+        max_response_bytes: int = 5_000_000,
     ):
         self.rate_limiter = RateLimiter(requests_per_second=requests_per_second)
         self.semaphore = asyncio.Semaphore(max_concurrent)
         self.timeout = aiohttp.ClientTimeout(total=timeout_seconds)
         self.max_retries = max_retries
+        self.verify_tls = verify_tls
+        self.max_response_bytes = max_response_bytes
         self._circuit_breakers: Dict[str, CircuitBreaker] = {}
         self._session: Optional[aiohttp.ClientSession] = None
 
@@ -102,15 +106,27 @@ class ResilientHttpClient:
             for attempt in range(self.max_retries + 1):
                 await self.rate_limiter.acquire()
                 try:
-                    async with self._session.get(url, ssl=False) as resp:
-                        text = await resp.text(errors='replace')
+                    async with self._session.get(url, ssl=self.verify_tls) as resp:
+                        body = await resp.content.read(self.max_response_bytes + 1)
+                        if len(body) > self.max_response_bytes:
+                            cb.record_failure()
+                            return {
+                                "status": resp.status,
+                                "text": "",
+                                "headers": dict(resp.headers),
+                                "error": "response_too_large",
+                                "skipped": False,
+                            }
+                        charset = resp.charset or "utf-8"
+                        text = body.decode(charset, errors="replace")
                         headers = dict(resp.headers)
-                        # Ensure text is properly decoded as UTF-8
-                        if isinstance(text, bytes):
-                            text = text.decode('utf-8', errors='replace')
                         if resp.status >= 400:
                             if resp.status in (429, 500, 502, 503, 504) and attempt < self.max_retries:
-                                wait = int(resp.headers.get("Retry-After", 2 ** attempt))
+                                try:
+                                    wait = int(resp.headers.get("Retry-After", 2 ** attempt))
+                                except (TypeError, ValueError):
+                                    wait = 2 ** attempt
+                                wait = max(0, min(wait, 60))
                                 logger.warning(
                                     f"Transient HTTP {resp.status} for {url}, retrying after {wait}s"
                                 )
@@ -118,7 +134,8 @@ class ResilientHttpClient:
                                 await asyncio.sleep(wait)
                                 continue
 
-                            cb.record_failure()
+                            if resp.status == 429 or resp.status >= 500:
+                                cb.record_failure()
                             return {
                                 "status": resp.status,
                                 "text": text,
