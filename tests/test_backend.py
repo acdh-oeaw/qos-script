@@ -18,12 +18,20 @@ class DummySession:
         return DummyResponse()
 
 
+class FailingSession:
+    def put(self, url, json=None):
+        raise RuntimeError('connection lost')
+
+
 class SaveStructuredReportTests(unittest.TestCase):
     def setUp(self):
         self.redmine = Redmine.__new__(Redmine)
         self.redmine.baseUrl = 'https://redmine.example.invalid'
         self.redmine.logIssueId = 42
         self.redmine.session = DummySession()
+        self.redmine._min_interval = 0
+        self.redmine._last_request_time = 0
+        self.redmine.maxDescriptionBytes = 60000
 
     def test_formats_redmine_ids_as_textile_links(self):
         report = {
@@ -260,7 +268,55 @@ class SaveStructuredReportTests(unittest.TestCase):
         description = self.redmine.session.calls[0][1]['issue']['description']
 
         self.assertIn('protected-service', description)
-        self.assertEqual(description.count('🛡️ Bot Protection (Anubis)'), 5)
+        self.assertEqual(description.count('Bot Protection (Anubis)'), 5)
+        self.assertNotIn('🛡', description)
+
+    def test_replaces_four_byte_unicode_in_report_data(self):
+        report = {
+            'missing_id': [
+                {
+                    'project': 'Project',
+                    'users_short': 'User',
+                    'namespace': 'ns',
+                    'name': 'emoji-🚀-service',
+                    'endpoint': 'https://example.invalid',
+                }
+            ],
+        }
+
+        self.redmine.saveStructuredReport(report)
+
+        description = self.redmine.session.calls[0][1]['issue']['description']
+        self.assertIn('emoji-?-service', description)
+        self.assertTrue(all(ord(char) <= 0xFFFF for char in description))
+
+    def test_request_failure_does_not_escape_report_saving(self):
+        self.redmine.session = FailingSession()
+
+        self.redmine.saveStructuredReport({})
+
+    def test_truncates_large_report_below_redmine_text_limit(self):
+        self.redmine.maxDescriptionBytes = 500
+        report = {
+            'missing_id': [
+                {
+                    'project': 'Large Project',
+                    'users_short': 'User',
+                    'namespace': 'namespace',
+                    'name': f'service-{index}-' + ('x' * 100),
+                    'endpoint': 'https://example.invalid',
+                }
+                for index in range(20)
+            ],
+        }
+
+        self.redmine.saveStructuredReport(report)
+
+        description = self.redmine.session.calls[0][1]['issue']['description']
+        self.assertLessEqual(len(description.encode('utf-8')), 500)
+        self.assertIn('Report truncated', description)
+        content = description.split('\n\n_Report truncated', 1)[0]
+        self.assertTrue(content.splitlines()[-1].endswith('|'))
 
 
 if __name__ == '__main__':

@@ -36,6 +36,7 @@ class RecordError(Exception):
     pass
 
 class Redmine(IBackend):
+    maxDescriptionBytes = 60000
     customFields = None
     envTypes = None
     logIssueId = None
@@ -137,6 +138,7 @@ class Redmine(IBackend):
         """Remove characters that break Textile table formatting."""
         if not isinstance(value, str):
             value = str(value)
+        value = self._redmine_safe_text(value)
         value = value.replace("|", "/")
         value = value.replace("\n", " ")
         value = value.replace("\r", "")
@@ -144,6 +146,36 @@ class Redmine(IBackend):
         if len(value) > 200:
             value = value[:200] + "..."
         return value
+
+    def _redmine_safe_text(self, value):
+        """Return text compatible with Redmine databases using 3-byte UTF-8."""
+        # Some Redmine installations still use MySQL's 3-byte ``utf8``
+        # encoding.  Keep report data within the BMP so a service name or
+        # check result containing an emoji cannot make the issue update fail
+        # with a generic HTTP 500 response.
+        return ''.join(char if ord(char) <= 0xFFFF else '?' for char in value)
+
+    def _limit_description_size(self, description):
+        """Keep issue descriptions below Redmine/MySQL TEXT size limits."""
+        encoded = description.encode('utf-8')
+        if len(encoded) <= self.maxDescriptionBytes:
+            return description
+
+        suffix = '\n\n_Report truncated because it exceeded the Redmine description size limit._'
+        available = self.maxDescriptionBytes - len(suffix.encode('utf-8'))
+        truncated = encoded[:available].decode('utf-8', errors='ignore')
+
+        # Avoid ending halfway through a Textile table row.
+        last_newline = truncated.rfind('\n')
+        if last_newline >= 0:
+            truncated = truncated[:last_newline]
+
+        logging.warning(
+            'Redmine log issue description is %d bytes; truncating it to at most %d bytes',
+            len(encoded),
+            self.maxDescriptionBytes,
+        )
+        return truncated + suffix
 
     def _format_redmine_id(self, redmine_id):
         """Render a Redmine issue reference as plain text for Redmine auto-linking."""
@@ -358,7 +390,7 @@ class Redmine(IBackend):
                             provider = checks_map[check_name].get('bot_protection')
                             if provider:
                                 provider = self._sanitize_cell(provider)
-                                return f'🛡️ Bot Protection ({provider})'
+                                return f'Bot Protection ({provider})'
                             return '-'
                         elif s == 'ERROR':
                             details = self._sanitize_cell(d)
@@ -382,7 +414,7 @@ class Redmine(IBackend):
                             provider = r.get('bot_protection')
                             if provider:
                                 provider = self._sanitize_cell(provider)
-                                return f'🛡️ Bot Protection ({provider})'
+                                return f'Bot Protection ({provider})'
                             if d:
                                 return f'- {self._sanitize_cell(d)[:30]}'
                             return '-'
@@ -427,12 +459,21 @@ class Redmine(IBackend):
         if not desc:
             desc = 'No issues found.'
 
+        desc = self._limit_description_size(self._redmine_safe_text(desc))
+        logging.info(
+            'Updating Redmine log issue #%s with a %d-byte description',
+            self.logIssueId,
+            len(desc.encode('utf-8')),
+        )
         data = {'issue': {'description': desc}}
-        resp = self.session.put(
+        resp = self._send(
+            'put',
             '%s/issues/%d.json' % (self.baseUrl, self.logIssueId),
             json=data
         )
-        if resp.status_code not in (200, 204):
+        if resp is None:
+            logging.error('Log issue update failed: No response')
+        elif resp.status_code not in (200, 204):
             logging.error('Log issue update failed: %d %s', resp.status_code, resp.text)
 
     def parseLog(self, log):
