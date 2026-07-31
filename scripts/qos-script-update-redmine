@@ -16,10 +16,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from acdhQos.backend import *
 from acdhQos.cluster import *
 from acdhQos.redmine_helpers import format_container_description_textile
-from checks import check_acdh_logo, check_helpdesk_email, check_accessibility, check_imprint_page
+from checks import (
+    bot_protection_from_results,
+    detect_bot_protection,
+    make_bot_protection_results,
+    render_and_check_page,
+)
 from checks.detect_type import detect_service_type
 from config import config as app_config
 from utils.http_client import ResilientHttpClient
+from utils.page_renderer import PlaywrightPageRenderer
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--redmineUrl', default=None)
@@ -59,6 +65,7 @@ def format_checks_for_redmine(checks: List[Dict[str, Any]]) -> str:
             "FAIL": "❌",
             "WARN": "⚠️",
             "ERROR": "🔧",
+            "SKIP": "🛡️",
         }.get(c.get("status"), "❓")
 
         details = c.get("details", "")
@@ -69,11 +76,22 @@ def format_checks_for_redmine(checks: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-async def run_all_checks(endpoint_url: str, http_client: ResilientHttpClient) -> tuple:
+async def run_all_checks(
+    endpoint_url: str,
+    http_client: ResilientHttpClient,
+    renderer: PlaywrightPageRenderer,
+) -> tuple:
     """Run all checks and return (service_type, check_results)."""
     response = await http_client.get(endpoint_url)
     status = response.get('status', 0)
     html = response.get('text', '')
+
+    bot_protection = detect_bot_protection(
+        html=html,
+        headers=response.get('headers', {}),
+    )
+    if bot_protection:
+        return 'Frontend', make_bot_protection_results(bot_protection)
     
     # Detect service type (Frontend, Backend, or Unknown)
     service_type = detect_service_type(endpoint_url, html, status)
@@ -106,12 +124,13 @@ async def run_all_checks(endpoint_url: str, http_client: ResilientHttpClient) ->
         }]
 
     # For Frontend services, run full checks
+    content_checks = await render_and_check_page(renderer, endpoint_url, http_client)
+    bot_protection = bot_protection_from_results(content_checks)
+    if bot_protection:
+        return service_type, make_bot_protection_results(bot_protection)
     return service_type, [
         {"check": "Reachability", "status": "PASS", "details": f"HTTP {status}"},
-        check_acdh_logo(html=html, url=endpoint_url),
-        check_helpdesk_email(html=html),
-        await check_imprint_page(html=html, url=endpoint_url, http_client=http_client),
-        check_accessibility(html=html, url=endpoint_url),
+        *content_checks,
     ]
 
 
@@ -127,14 +146,21 @@ async def main_async(data: List[Dict[str, Any]], backend: Any = None) -> dict:
         max_concurrent=app_config["http"]["max_concurrent"],
         timeout_seconds=app_config["http"]["timeout_seconds"],
         max_retries=app_config["http"]["max_retries"],
-    ) as http_client:
+    ) as http_client, PlaywrightPageRenderer(
+        timeout_seconds=app_config["http"]["timeout_seconds"],
+        max_concurrent=app_config["http"]["max_concurrent"],
+    ) as renderer:
         for i in data:
             try:
                 if i is None:
                     continue
 
                 if i.get('endpoint'):
-                    service_type, checks = await run_all_checks(i['endpoint'], http_client)
+                    service_type, checks = await run_all_checks(
+                        i['endpoint'],
+                        http_client,
+                        renderer,
+                    )
                     qos_entries.append({
                         'redmine_id': i.get('id', ''),
                         'name': i.get('name', ''),
@@ -246,4 +272,3 @@ finally:
         with open(logPath, encoding='utf-8') as fd:
             backend.end(fd.read(), procServers, report=report)
     os.unlink(logPath)
-

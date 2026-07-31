@@ -22,6 +22,11 @@ DEFAULTS = {
             "legal-notice",
             "legal_notice",
         ],
+        "accessibility_statement_keywords": [
+            "accessibility",
+            "accessibility-statement",
+            "barrierefreiheit",
+        ],
     },
     "http": {
         "requests_per_second": 2.0,
@@ -123,6 +128,12 @@ def _apply_env_overrides(config):
     imprint_keywords = os.getenv("QOS_IMPRINT_KEYWORDS")
     if imprint_keywords:
         config["checks"]["imprint_keywords"] = _parse_list(imprint_keywords)
+
+    accessibility_keywords = os.getenv("QOS_ACCESSIBILITY_STATEMENT_KEYWORDS")
+    if accessibility_keywords:
+        config["checks"]["accessibility_statement_keywords"] = _parse_list(
+            accessibility_keywords
+        )
 
     config["http"]["requests_per_second"] = _float_env(
         "QOS_HTTP_REQUESTS_PER_SECOND", config["http"]["requests_per_second"]

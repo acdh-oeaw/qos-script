@@ -5,7 +5,7 @@ This repository contains a tool that discovers services in Kubernetes, runs webs
 ## What this project does
 
 - Discovers services by reading Kubernetes ingress resources.
-- Fetches each service homepage once and runs HTML-based checks.
+- Checks reachability with HTTP, then renders frontend pages in headless Chromium.
 - Writes formatted results back to Redmine, keeping service records up to date.
 - Provides a small restore helper for historical Redmine issue restoration.
 
@@ -17,7 +17,8 @@ This is the async runner and main entrypoint for service checks.
 
 - It uses `utils/k8s_client.py` to discover ingresses in the cluster.
 - It creates a shared `ResilientHttpClient` from `utils/http_client.py`.
-- It fetches each service URL exactly once and passes the returned HTML into every check.
+- It uses the shared HTTP client for reachability and a shared Playwright browser for
+  JavaScript-rendered content checks.
 - It batches service execution by `runner.batch_size` and waits `runner.batch_delay` between batches.
 - It handles individual service failures and continues processing remaining services.
 
@@ -29,6 +30,12 @@ It harvests Rancher/Rancher-derived services, runs QoS checks, formats a Redmine
 ## What is checked
 
 The current QoS checks are implemented in `checks/`:
+
+- `checks/bot_protection.py`
+  - Detects Anubis, Cloudflare, hCaptcha, and generic human-verification
+    challenges from HTTP headers and rendered page markers.
+  - Marks every QoS criterion as skipped when protection prevents a conclusive
+    check.
 
 - `checks/logo_check.py`
   - Verifies an ACDH logo is present in the page source or image tags.
@@ -50,6 +57,7 @@ The current QoS checks are implemented in `checks/`:
     - viewport meta tag
     - `<img>` tags with `alt`
     - form inputs with label or aria labeling
+    - a link to an accessibility statement
 
 ## Configuration
 
@@ -61,6 +69,8 @@ Configuration is centralized in `config.yaml` and loaded by `config.py`.
   - `helpdesk_email`: email to look for in helpdesk checks.
   - `logo_patterns`: list of strings to search for in logo HTML.
   - `imprint_keywords`: list of keywords used to find imprint/legal links.
+  - `accessibility_statement_keywords`: list of keywords used to find an
+    accessibility-statement link.
 
 - `http`
   - `requests_per_second`: global HTTP request rate for the shared client.
@@ -86,6 +96,7 @@ The following variables can override values from `config.yaml`:
 - `QOS_HELPDESK_EMAIL`
 - `QOS_LOGO_PATTERNS`
 - `QOS_IMPRINT_KEYWORDS`
+- `QOS_ACCESSIBILITY_STATEMENT_KEYWORDS`
 - `QOS_HTTP_REQUESTS_PER_SECOND`
 - `QOS_HTTP_MAX_CONCURRENT`
 - `QOS_HTTP_TIMEOUT_SECONDS`
@@ -101,6 +112,7 @@ Install dependencies:
 
 ```bash
 pip install -r requirements.txt
+playwright install chromium
 ```
 
 Run the async runner directly:
@@ -181,6 +193,8 @@ python3 scripts/qos-script-restore-from-redmine --redmineUrl https://custom-redm
 ## Architecture notes
 
 - `utils/http_client.py` manages a single shared `aiohttp.ClientSession`.
+- `utils/page_renderer.py` manages a shared headless Chromium instance and creates
+  an isolated browser context for each service page.
 - `utils/rate_limiter.py` implements token-bucket rate limiting.
 - `utils/k8s_client.py` implements Kubernetes API throttling and pagination.
 - `acdhQos/backend.py` contains the Redmine backend helper with request throttling and improved error handling.
@@ -189,8 +203,6 @@ python3 scripts/qos-script-restore-from-redmine --redmineUrl https://custom-redm
 
 The repository also contains GitHub Actions and deployment configuration, typically deploying the update script in a CronJob.
 The deployment uses the Redmine sync wrapper `scripts/qos-script-update-redmine` and runtime secrets like `REDMINE_PSWD` and `RANCHER_TOKEN`.
-
-
 
 
 

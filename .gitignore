@@ -1,8 +1,56 @@
-.Rproj.user
+# Python environments and generated files
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Test, coverage, and type-checker output
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+
+# Playwright output and downloaded browser caches
+playwright-report/
+test-results/
+blob-report/
+.cache/ms-playwright/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+.secrets/
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+config.local.yaml
+config.local.yml
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+tmp/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+
+# R/RStudio local state
+.Rproj.user/
 .Rhistory
 .RData
 .Ruserdata
-*egg-info
-build
-dist
-__pycache__

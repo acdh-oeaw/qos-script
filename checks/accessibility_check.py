@@ -1,5 +1,7 @@
 from bs4 import BeautifulSoup
 
+from config import config
+
 
 def check_accessibility(html: str, url: str = "") -> dict:
     """Basic accessibility checks on the service page HTML."""
@@ -27,6 +29,23 @@ def check_accessibility(html: str, url: str = "") -> dict:
         viewport = soup.find("meta", attrs={"name": "viewport"})
         if not viewport:
             issues.append("Missing viewport meta tag")
+
+        statement_keywords = config.get("checks", {}).get(
+            "accessibility_statement_keywords",
+            ["accessibility", "barrierefreiheit"],
+        )
+        statement_link = False
+        for link in soup.find_all("a", href=True):
+            href = link.get("href", "").lower()
+            text = link.get_text(" ", strip=True).lower()
+            if any(
+                keyword.lower() in href or keyword.lower() in text
+                for keyword in statement_keywords
+            ):
+                statement_link = True
+                break
+        if not statement_link:
+            issues.append("No accessibility statement link found")
 
         inputs = soup.find_all("input")
         for inp in inputs:

@@ -4,10 +4,17 @@ import traceback
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
-from checks import check_acdh_logo, check_helpdesk_email, check_accessibility, check_imprint_page
+from checks import (
+    bot_protection_from_results,
+    detect_bot_protection,
+    make_bot_protection_results,
+    render_and_check_page,
+    run_checks_on_rendered_page,
+)
 from config import config as app_config
 from utils.http_client import ResilientHttpClient
 from utils.k8s_client import ThrottledK8sClient
+from utils.page_renderer import PlaywrightPageRenderer, RenderedPage
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +54,7 @@ def format_checks_for_redmine(checks: List[Dict[str, Any]]) -> str:
             "FAIL": "❌",
             "WARN": "⚠️",
             "ERROR": "🔧",
+            "SKIP": "🛡️",
         }.get(c.get("status"), "❓")
         details = c.get("details", "")
         if c.get("issues"):
@@ -66,6 +74,7 @@ async def fetch_service_page(
         return {
             "status": 200,
             "text": "<html><head><title>Dry run</title></head><body>Dry run content</body></html>",
+            "headers": {},
             "error": None,
             "skipped": False,
         }
@@ -74,12 +83,21 @@ async def fetch_service_page(
 
 async def run_checks_for_service(
     http_client: ResilientHttpClient,
+    renderer: PlaywrightPageRenderer,
     url: str,
     service_name: str,
     dry_run: bool,
 ) -> Dict[str, Any]:
     result = {"service": service_name, "url": url, "checks": []}
     response = await fetch_service_page(http_client, url, dry_run)
+
+    bot_protection = detect_bot_protection(
+        html=response.get("text", ""),
+        headers=response.get("headers", {}),
+    )
+    if bot_protection:
+        result["checks"] = make_bot_protection_results(bot_protection)
+        return result
 
     if response["skipped"]:
         result["checks"].append({
@@ -98,14 +116,24 @@ async def run_checks_for_service(
         })
         return result
 
-    html = response["text"]
-
-    result["checks"] = [
-        check_acdh_logo(html=html, url=url),
-        check_helpdesk_email(html=html),
-        await check_imprint_page(html=html, url=url, http_client=http_client),
-        check_accessibility(html=html, url=url),
-    ]
+    result["checks"].append({
+        "check": "Reachability",
+        "status": "PASS",
+        "details": f"HTTP {response['status']}",
+    })
+    if dry_run:
+        content_checks = await run_checks_on_rendered_page(
+            RenderedPage(html=response["text"]),
+            url,
+            http_client,
+        )
+    else:
+        content_checks = await render_and_check_page(renderer, url, http_client)
+    bot_protection = bot_protection_from_results(content_checks)
+    if bot_protection:
+        result["checks"] = make_bot_protection_results(bot_protection)
+        return result
+    result["checks"].extend(content_checks)
     return result
 
 
@@ -166,7 +194,10 @@ async def main():
         max_concurrent=config.max_concurrent_http,
         timeout_seconds=config.http_timeout,
         max_retries=config.max_retries,
-    ) as http_client:
+    ) as http_client, PlaywrightPageRenderer(
+        timeout_seconds=config.http_timeout,
+        max_concurrent=config.max_concurrent_http,
+    ) as renderer:
         all_results = []
         batch_num = 0
         async for batch in iter_service_batches():
@@ -175,6 +206,7 @@ async def main():
             tasks = [
                 run_checks_for_service(
                     http_client,
+                    renderer,
                     svc["url"],
                     svc["name"],
                     config.dry_run,

@@ -10,6 +10,10 @@ checks:
     - "impressum"
     - "legal-notice"
     - "legal_notice"
+  accessibility_statement_keywords:
+    - "accessibility"
+    - "accessibility-statement"
+    - "barrierefreiheit"
 
 http:
   requests_per_second: 2.0

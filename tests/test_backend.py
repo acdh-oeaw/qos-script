@@ -201,6 +201,67 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.assertIn('✓', description)
         self.assertIn('✗ missing', description)
 
+    def test_reports_browser_rendering_errors(self):
+        report = {
+            'qos': [
+                {
+                    'redmine_id': '793',
+                    'name': 'render-error',
+                    'endpoint': 'https://render-error.example.invalid',
+                    'service_type': 'Frontend',
+                    'checks': [
+                        {'check': 'Reachability', 'status': 'PASS', 'details': 'HTTP 200'},
+                        {
+                            'check': 'ACDH Logo',
+                            'status': 'ERROR',
+                            'details': 'Browser rendering failed: timeout',
+                        },
+                    ],
+                },
+            ],
+        }
+
+        self.redmine.saveStructuredReport(report)
+
+        description = self.redmine.session.calls[0][1]['issue']['description']
+
+        self.assertIn('render-error', description)
+        self.assertIn('⚙ Browser rendering failed: timeout', description)
+
+    def test_displays_bot_protection_in_every_qos_cell(self):
+        bot_check = {
+            'status': 'SKIP',
+            'details': 'Blocked by bot protection (Anubis)',
+            'bot_protection': 'Anubis',
+        }
+        report = {
+            'qos': [
+                {
+                    'redmine_id': '794',
+                    'name': 'protected-service',
+                    'endpoint': 'https://protected.example.invalid',
+                    'service_type': 'Frontend',
+                    'checks': [
+                        {'check': check_name, **bot_check}
+                        for check_name in (
+                            'Reachability',
+                            'ACDH Logo',
+                            'Helpdesk Email',
+                            'Imprint Page',
+                            'Accessibility',
+                        )
+                    ],
+                },
+            ],
+        }
+
+        self.redmine.saveStructuredReport(report)
+
+        description = self.redmine.session.calls[0][1]['issue']['description']
+
+        self.assertIn('protected-service', description)
+        self.assertEqual(description.count('🛡️ Bot Protection (Anubis)'), 5)
+
 
 if __name__ == '__main__':
     unittest.main()

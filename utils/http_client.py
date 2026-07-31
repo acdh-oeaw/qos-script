@@ -90,7 +90,13 @@ class ResilientHttpClient:
 
         if not cb.can_proceed():
             logger.info(f"Circuit breaker OPEN for {host}, skipping {url}")
-            return {"status": 0, "text": "", "error": "circuit_breaker_open", "skipped": True}
+            return {
+                "status": 0,
+                "text": "",
+                "headers": {},
+                "error": "circuit_breaker_open",
+                "skipped": True,
+            }
 
         async with self.semaphore:
             for attempt in range(self.max_retries + 1):
@@ -98,6 +104,7 @@ class ResilientHttpClient:
                 try:
                     async with self._session.get(url, ssl=False) as resp:
                         text = await resp.text(errors='replace')
+                        headers = dict(resp.headers)
                         # Ensure text is properly decoded as UTF-8
                         if isinstance(text, bytes):
                             text = text.decode('utf-8', errors='replace')
@@ -115,6 +122,7 @@ class ResilientHttpClient:
                             return {
                                 "status": resp.status,
                                 "text": text,
+                                "headers": headers,
                                 "error": f"HTTP {resp.status}",
                                 "skipped": False,
                             }
@@ -123,6 +131,7 @@ class ResilientHttpClient:
                         return {
                             "status": resp.status,
                             "text": text,
+                            "headers": headers,
                             "error": None,
                             "skipped": False,
                         }
@@ -141,4 +150,10 @@ class ResilientHttpClient:
                     wait = 2 ** attempt
                     await asyncio.sleep(wait)
 
-        return {"status": 0, "text": "", "error": "max_retries_exceeded", "skipped": False}
+        return {
+            "status": 0,
+            "text": "",
+            "headers": {},
+            "error": "max_retries_exceeded",
+            "skipped": False,
+        }

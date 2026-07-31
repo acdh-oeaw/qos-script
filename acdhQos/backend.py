@@ -324,7 +324,8 @@ class Redmine(IBackend):
             qos_with_issues = [
                 q for q in qos
                 if not self._is_dev_domain(q.get('endpoint', '')) and any(
-                    c.get('status', '') in ('FAIL', 'WARN', 'SKIP') for c in q.get('checks', [])
+                    c.get('status', '') in ('FAIL', 'WARN', 'ERROR', 'SKIP')
+                    for c in q.get('checks', [])
                 )
             ]
             if qos_with_issues:
@@ -354,7 +355,16 @@ class Redmine(IBackend):
                                 return '!/images/warning.png! ' + details[:120]
                             return '!/images/warning.png!'
                         elif s == 'SKIP':
+                            provider = checks_map[check_name].get('bot_protection')
+                            if provider:
+                                provider = self._sanitize_cell(provider)
+                                return f'🛡️ Bot Protection ({provider})'
                             return '-'
+                        elif s == 'ERROR':
+                            details = self._sanitize_cell(d)
+                            if details:
+                                return f'⚙ {details[:120]}'
+                            return '⚙'
                         return '-'
 
                     def reachable_icon():
@@ -369,6 +379,10 @@ class Redmine(IBackend):
                                 return f'✗ {details[:30]}'
                             return '✗'
                         elif s == 'SKIP':
+                            provider = r.get('bot_protection')
+                            if provider:
+                                provider = self._sanitize_cell(provider)
+                                return f'🛡️ Bot Protection ({provider})'
                             if d:
                                 return f'- {self._sanitize_cell(d)[:30]}'
                             return '-'
@@ -610,4 +624,3 @@ class RedmineRecord(IRecord):
            field = RedmineRecord.mapping[field]
         value = [i['value'] for i in data['custom_fields'] if i['name'] == field]
         return value[0] if len(value) > 0 else None
-
