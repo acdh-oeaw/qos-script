@@ -70,11 +70,12 @@ class RenderedChecksTests(unittest.IsolatedAsyncioTestCase):
     async def test_browser_failure_marks_all_content_checks_as_errors(self):
         renderer = FakeRenderer(error=RuntimeError("chromium unavailable"))
 
-        checks = await render_and_check_page(
-            renderer,
-            "https://spa.example.invalid",
-            FakeHttpClient(),
-        )
+        with self.assertLogs('checks.rendered_checks', level='WARNING'):
+            checks = await render_and_check_page(
+                renderer,
+                "https://spa.example.invalid",
+                FakeHttpClient(),
+            )
 
         self.assertEqual(len(checks), 4)
         self.assertTrue(all(check["status"] == "ERROR" for check in checks))

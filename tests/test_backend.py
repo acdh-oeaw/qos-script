@@ -297,7 +297,8 @@ class SaveStructuredReportTests(unittest.TestCase):
     def test_request_failure_does_not_escape_report_saving(self):
         self.redmine.session = FailingSession()
 
-        self.redmine.saveStructuredReport({})
+        with self.assertLogs(level='ERROR'):
+            self.redmine.saveStructuredReport({})
 
     def test_truncates_large_report_below_redmine_text_limit(self):
         self.redmine.maxDescriptionBytes = 500
@@ -314,7 +315,8 @@ class SaveStructuredReportTests(unittest.TestCase):
             ],
         }
 
-        self.redmine.saveStructuredReport(report)
+        with self.assertLogs(level='WARNING'):
+            self.redmine.saveStructuredReport(report)
 
         description = self.redmine.session.calls[0][1]['issue']['description']
         self.assertLessEqual(len(description.encode('utf-8')), 500)

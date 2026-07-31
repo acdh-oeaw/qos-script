@@ -74,7 +74,8 @@ class UpdateScriptTests(unittest.TestCase):
         try:
             update_script.make_backend = lambda args: FakeBackend()
             update_script.Rancher = FakeRancher
-            result = update_script.run(self.make_args())
+            with self.assertLogs(update_script.logger, level='WARNING'):
+                result = update_script.run(self.make_args())
         finally:
             update_script.make_backend = old_backend
             update_script.Rancher = old_rancher
@@ -108,7 +109,8 @@ class UpdateScriptTests(unittest.TestCase):
         try:
             update_script.make_backend = lambda args: FakeBackend()
             update_script.Rancher = FailingRancher
-            result = update_script.run(self.make_args())
+            with self.assertLogs(update_script.logger, level='ERROR') as captured:
+                result = update_script.run(self.make_args())
         finally:
             update_script.make_backend = old_backend
             update_script.Rancher = old_rancher
@@ -116,6 +118,7 @@ class UpdateScriptTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertEqual(len(published_reports), 1)
         self.assertIn('Fatal run error', published_reports[0]['other_errors'][0])
+        self.assertTrue(any('Rancher unavailable' in message for message in captured.output))
 
 
 if __name__ == '__main__':
