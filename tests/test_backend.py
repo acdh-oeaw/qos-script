@@ -105,11 +105,11 @@ class SaveStructuredReportTests(unittest.TestCase):
             'qos': [
                 {
                     'redmine_id': '789',
-                    'name': 'demo-backend',
+                    'name': 'demo-storage',
                     'endpoint': 'https://backend.example.invalid',
                     'service_type': 'Backend',
                     'checks': [
-                        {'check': 'Reachability', 'status': 'FAIL', 'details': 'down'},
+                        {'check': 'Reachability', 'status': 'FAIL', 'details': 'HTTP 503'},
                     ],
                 },
             ],
@@ -119,7 +119,7 @@ class SaveStructuredReportTests(unittest.TestCase):
 
         description = self.redmine.session.calls[0][1]['issue']['description']
 
-        self.assertIn('|#789|demo-backend|backend.example.invalid|Backend|✗ down|-|-|-|-|', description)
+        self.assertIn('|#789|demo-storage|backend.example.invalid|Backend|✗ HTTP 503|-|-|-|-|', description)
 
     def test_keeps_missing_redmine_ids_even_for_acdh_dev_domains(self):
         report = {
@@ -200,7 +200,8 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.assertIn('live-service', description)
 
     def test_omits_qos_rows_by_service_name(self):
-        names = ('archive-rest-in-peace', 'scheduled-Jobs-worker', 'live-service')
+        excluded = ('archive-rest-in-peace', 'scheduled-Jobs-worker', 'project-API-v2', 'project-backend', 'baserow-minio')
+        names = (*excluded, 'live-service', 'apis-core')
         report = {'qos': [
             {
                 'name': name,
@@ -213,9 +214,10 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.redmine.saveStructuredReport(report)
 
         description = self.redmine.session.calls[0][1]['issue']['description']
-        self.assertNotIn('|archive-rest-in-peace|', description)
-        self.assertNotIn('|scheduled-Jobs-worker|', description)
+        for name in excluded:
+            self.assertNotIn(f'|{name}|', description)
         self.assertIn('|live-service|', description)
+        self.assertIn('|apis-core|', description)
 
     def test_omits_qos_rows_by_hostname(self):
         endpoints = {
@@ -225,6 +227,8 @@ class SaveStructuredReportTests(unittest.TestCase):
             'personal-service': 'https://hpirker-test.example.invalid',
             'live-service': 'https://live.example.invalid/noske/hpirker/acdh-dev.oeaw.ac.at',
             'other-development-service': 'https://demo.acdh-ch-dev.oeaw.ac.at',
+            'singular-host-service': 'https://legion-API.example.invalid',
+            'plural-host-service': 'https://apis.example.invalid',
         }
         report = {
             'qos': [
@@ -250,10 +254,12 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.assertNotIn('|development-root|', description)
         self.assertNotIn('|search-service|', description)
         self.assertNotIn('|personal-service|', description)
+        self.assertNotIn('|singular-host-service|', description)
         self.assertIn('|live-service|live.example.invalid|', description)
         self.assertIn('|other-development-service|demo.acdh-ch-dev.oeaw.ac.at|', description)
+        self.assertIn('|plural-host-service|apis.example.invalid|', description)
 
-    def test_keeps_accessibility_details_in_the_last_textile_cell(self):
+    def test_keeps_accessibility_status_in_last_textile_cell_and_details_below(self):
         report = {'qos': [{
             'redmine_id': '796',
             'name': 'accessible-test',
@@ -261,6 +267,7 @@ class SaveStructuredReportTests(unittest.TestCase):
             'service_type': 'Frontend',
             'checks': [
                 {'check': 'Reachability', 'status': 'PASS'},
+                {'check': 'Imprint Page', 'status': 'WARN', 'details': 'Long imprint label ' * 10},
                 {'check': 'Accessibility', 'status': 'FAIL', 'details': 'Missing <html> | No <h1>\nMissing <title>'},
             ],
         }]}
@@ -273,7 +280,13 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.assertEqual(len(header.strip('|').split('|')), 9)
         cells = row.strip('|').split('|')
         self.assertEqual(len(cells), 9)
-        self.assertEqual(cells[-1], '✗ Missing &lt;html&gt; / No &lt;h1&gt; Missing &lt;title&gt;')
+        self.assertEqual(cells[-2:], ['⚠', '✗'])
+        self.assertNotIn('Long imprint label', row)
+        self.assertIn('table{width:100%}.\n' + header, description)
+        table, details = description.split('h3. QoS Check Details')
+        self.assertIn(row, table)
+        self.assertIn('Imprint Page ⚠ Long imprint label', details)
+        self.assertIn('Accessibility ✗ Missing &lt;html&gt; / No &lt;h1&gt; Missing &lt;title&gt;', details)
 
     def test_omits_passing_services_and_marks_passed_checks(self):
         report = {
@@ -375,7 +388,8 @@ class SaveStructuredReportTests(unittest.TestCase):
         description = self.redmine.session.calls[0][1]['issue']['description']
 
         self.assertIn('protected-service', description)
-        self.assertEqual(description.count('Bot Protection (Anubis)'), 5)
+        self.assertIn('|Skip|Skip|Skip|Skip|Skip|', description)
+        self.assertEqual(description.count('Bot Protection (Anubis)'), 1)
         self.assertNotIn('🛡', description)
 
     def test_replaces_four_byte_unicode_in_report_data(self):

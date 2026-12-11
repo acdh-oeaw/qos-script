@@ -408,7 +408,7 @@ class Redmine(IBackend):
             qos_with_issues = []
             for q in qos:
                 service_name = str(q.get('name') or '').lower()
-                if 'rest-in-peace' in service_name or 'jobs' in service_name:
+                if any(marker in service_name for marker in ('rest-in-peace', 'jobs', 'backend', 'baserow')):
                     continue
                 endpoint = q.get('endpoint') or ''
                 if '://' not in endpoint:
@@ -417,6 +417,8 @@ class Redmine(IBackend):
                 hostname = parsed_endpoint.hostname or ''
                 if any(marker in hostname for marker in ('review', 'noske', 'hpirker', 'acdh-dev.oeaw.ac.at')):
                     continue
+                if re.search(r'api(?!s)', f'{service_name} {hostname}'):
+                    continue
                 if any(
                     c.get('status', '') in ('FAIL', 'WARN', 'ERROR', 'SKIP')
                     for c in q.get('checks', [])
@@ -424,86 +426,48 @@ class Redmine(IBackend):
                     qos_with_issues.append((q, parsed_endpoint.netloc.rsplit('@', 1)[-1]))
             if qos_with_issues:
                 desc += '\nh2. QoS Checks\n\n'
+                desc += 'table{width:100%}.\n'
                 desc += '|_. Redmine ID|_. Service|_. Domain|_. Type|_. Reachable|_. Logo|_. Helpdesk|_. Imprint|_. Accessibility|\n'
+                status_icons = {'PASS': '✓', 'FAIL': '✗', 'WARN': '⚠', 'ERROR': '⚙', 'SKIP': 'Skip'}
+                content_checks = ('ACDH Logo', 'Helpdesk Email', 'Imprint Page', 'Accessibility')
+                details = []
                 for q, domain in qos_with_issues:
                     checks = q.get('checks', [])
                     checks_map = {c['check']: c for c in checks}
-
-                    def icon(check_name):
-                        if check_name not in checks_map:
-                            return '-'
-                        s = checks_map[check_name].get('status', '')
-                        d = checks_map[check_name].get('details', '')
-                        if s == 'PASS':
-                            return '✓'
-                        elif s == 'FAIL':
-                            details = self._sanitize_cell(d)
-                            if details:
-                                return f'✗ {escape(details[:120], quote=False)}'
-                            return '✗'
-                        elif s == 'WARN':
-                            details = self._sanitize_cell(d)
-                            if details:
-                                if 'max_retries_exceeded' in details.lower() or 'circuit_breaker_open' in details.lower():
-                                    return '⚠️ Unreachable'
-                                return '!/images/warning.png! ' + escape(details[:120], quote=False)
-                            return '!/images/warning.png!'
-                        elif s == 'SKIP':
-                            provider = checks_map[check_name].get('bot_protection')
-                            if provider:
-                                provider = escape(self._sanitize_cell(provider), quote=False)
-                                return f'Bot Protection ({provider})'
-                            return '-'
-                        elif s == 'ERROR':
-                            details = self._sanitize_cell(d)
-                            if details:
-                                return f'⚙ {escape(details[:120], quote=False)}'
-                            return '⚙'
-                        return '-'
-
-                    def reachable_icon():
-                        r = checks_map.get('Reachability', {})
-                        s = r.get('status', '')
-                        d = r.get('details', '')
-                        if s == 'PASS':
-                            return '✓'
-                        elif s == 'FAIL':
-                            details = self._sanitize_cell(d)
-                            if details:
-                                return f'✗ {escape(details[:30], quote=False)}'
-                            return '✗'
-                        elif s == 'SKIP':
-                            provider = r.get('bot_protection')
-                            if provider:
-                                provider = escape(self._sanitize_cell(provider), quote=False)
-                                return f'Bot Protection ({provider})'
-                            if d:
-                                return '- ' + escape(self._sanitize_cell(d)[:30], quote=False)
-                            return '-'
-                        return '-'
-
+                    reachability = checks_map.get('Reachability', {})
+                    reachable = status_icons.get(reachability.get('status'), '-')
+                    http_status = str(reachability.get('details') or '')
+                    if reachable == '✗' and re.fullmatch(r'HTTP [45]\d{2}', http_status):
+                        reachable = f'{reachable} {http_status}'
                     stype = q.get('service_type', 'Unknown')
+                    name = self._sanitize_cell(q.get('name', ''))
+                    domain = self._sanitize_cell(domain)
+                    cells = [self._format_redmine_id(q.get('redmine_id', '')), name, domain,
+                             self._sanitize_cell(stype), reachable]
+                    cells.extend(
+                        '-' if stype == 'Backend' else status_icons.get(checks_map.get(check, {}).get('status'), '-')
+                        for check in content_checks
+                    )
+                    desc += '|' + '|'.join(cells) + '|\n'
 
-                    if stype == 'Backend':
-                        row = '|%s|%s|%s|Backend|%s|-|-|-|-|' % (
-                            self._format_redmine_id(q.get('redmine_id', '')),
-                            self._sanitize_cell(q.get('name', '')),
-                            self._sanitize_cell(domain),
-                            reachable_icon(),
-                        )
-                    else:
-                        row = '|%s|%s|%s|%s|%s|%s|%s|%s|%s|' % (
-                            self._format_redmine_id(q.get('redmine_id', '')),
-                            self._sanitize_cell(q.get('name', '')),
-                            self._sanitize_cell(domain),
-                            self._sanitize_cell(stype),
-                            reachable_icon(),
-                            icon('ACDH Logo'),
-                            icon('Helpdesk Email'),
-                            icon('Imprint Page'),
-                            icon('Accessibility'),
-                        )
-                    desc += row + '\n'
+                    messages = []
+                    for check in checks:
+                        status = check.get('status')
+                        if status not in ('FAIL', 'WARN', 'ERROR', 'SKIP'):
+                            continue
+                        provider = check.get('bot_protection')
+                        if provider:
+                            message = f'Bot Protection ({provider})'
+                        elif check.get('details'):
+                            message = f"{check['check']} {status_icons[status]} {check['details']}"
+                        else:
+                            continue
+                        messages.append(escape(self._sanitize_cell(message), quote=False))
+                    if messages:
+                        label = escape(f'{name} ({domain})', quote=False)
+                        details.append(f'* {label}: ' + ' · '.join(dict.fromkeys(messages)))
+                if details:
+                    desc += '\nh3. QoS Check Details\n\n' + '\n'.join(details) + '\n'
 
         # Section 4: Other Issues (filtered from noise)
         others = report.get('other_errors', [])
