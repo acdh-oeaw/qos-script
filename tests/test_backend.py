@@ -259,7 +259,8 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.assertIn('|other-development-service|demo.acdh-ch-dev.oeaw.ac.at|', description)
         self.assertIn('|plural-host-service|apis.example.invalid|', description)
 
-    def test_keeps_accessibility_status_in_last_textile_cell_and_details_below(self):
+    def test_keeps_accessibility_status_without_verbose_details(self):
+        self.redmine.maxDescriptionBytes = 350
         report = {'qos': [{
             'redmine_id': '796',
             'name': 'accessible-test',
@@ -281,12 +282,10 @@ class SaveStructuredReportTests(unittest.TestCase):
         cells = row.strip('|').split('|')
         self.assertEqual(len(cells), 9)
         self.assertEqual(cells[-2:], ['⚠', '✗'])
-        self.assertNotIn('Long imprint label', row)
+        self.assertNotIn('Long imprint label', description)
         self.assertIn('table{width:100%}.\n' + header, description)
-        table, details = description.split('h3. QoS Check Details')
-        self.assertIn(row, table)
-        self.assertIn('Imprint Page ⚠ Long imprint label', details)
-        self.assertIn('Accessibility ✗ Missing &lt;html&gt; / No &lt;h1&gt; Missing &lt;title&gt;', details)
+        self.assertNotIn('QoS Check Details', description)
+        self.assertNotIn('Report truncated', description)
 
     def test_omits_passing_services_and_marks_passed_checks(self):
         report = {
@@ -327,7 +326,7 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.assertNotIn('fully-passing', description)
         self.assertIn('mixed-results', description)
         self.assertIn('✓', description)
-        self.assertIn('✗ missing', description)
+        self.assertIn('|✓|✗|✓|✓|✓|', description)
 
     def test_reports_browser_rendering_errors(self):
         report = {
@@ -354,7 +353,7 @@ class SaveStructuredReportTests(unittest.TestCase):
         description = self.redmine.session.calls[0][1]['issue']['description']
 
         self.assertIn('render-error', description)
-        self.assertIn('⚙ Browser rendering failed: timeout', description)
+        self.assertIn('|✓|⚙|-|-|-|', description)
 
     def test_displays_bot_protection_in_every_qos_cell(self):
         bot_check = {
@@ -389,7 +388,7 @@ class SaveStructuredReportTests(unittest.TestCase):
 
         self.assertIn('protected-service', description)
         self.assertIn('|Skip|Skip|Skip|Skip|Skip|', description)
-        self.assertEqual(description.count('Bot Protection (Anubis)'), 1)
+        self.assertNotIn('Bot Protection (Anubis)', description)
         self.assertNotIn('🛡', description)
 
     def test_replaces_four_byte_unicode_in_report_data(self):

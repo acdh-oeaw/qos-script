@@ -156,6 +156,10 @@ async def run_qos_checks(data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     service_type, check_results = outcome
                     statuses = ', '.join(f"{check['check']}={check['status']}" for check in check_results)
                     logger.info('QoS result %s (%s): %s', item.get('name'), endpoint, statuses)
+                    for check in check_results:
+                        if check['status'] != 'PASS' and check.get('details'):
+                            logger.debug('QoS detail %s (%s): %s=%s %r', item.get('name'), endpoint,
+                                         check['check'], check['status'], check['details'])
                 results.append({
                     'redmine_id': item.get('id', ''),
                     'name': item.get('name', ''),

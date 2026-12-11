@@ -43,6 +43,25 @@ class UpdateScriptTests(unittest.TestCase):
             rancherSkipTypes=[],
         )
 
+    def test_qos_logs_details_for_nonpassing_checks(self):
+        data = [{'name': 'demo', 'endpoint': 'https://demo.example.invalid'}]
+        checks = [
+            {'check': 'Reachability', 'status': 'PASS', 'details': 'HTTP 200'},
+            {'check': 'Accessibility', 'status': 'WARN', 'details': 'No accessibility statement link found'},
+        ]
+
+        with (
+            patch.object(update_script, 'ResilientHttpClient'),
+            patch.object(update_script, 'PlaywrightPageRenderer'),
+            patch.object(update_script, 'run_all_checks', return_value=('Frontend', checks)),
+            self.assertLogs(update_script.logger, level='DEBUG') as captured,
+        ):
+            asyncio.run(update_script.run_qos_checks(data))
+
+        log = '\n'.join(captured.output)
+        self.assertIn("Accessibility=WARN 'No accessibility statement link found'", log)
+        self.assertNotIn('HTTP 200', log)
+
     def test_run_restores_notifications_before_single_summary(self):
         events = []
 

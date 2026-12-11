@@ -4,7 +4,6 @@ import logging
 import re
 import time
 import urllib
-from html import escape
 import requests
 from requests.exceptions import RequestException
 
@@ -430,7 +429,6 @@ class Redmine(IBackend):
                 desc += '|_. Redmine ID|_. Service|_. Domain|_. Type|_. Reachable|_. Logo|_. Helpdesk|_. Imprint|_. Accessibility|\n'
                 status_icons = {'PASS': '✓', 'FAIL': '✗', 'WARN': '⚠', 'ERROR': '⚙', 'SKIP': 'Skip'}
                 content_checks = ('ACDH Logo', 'Helpdesk Email', 'Imprint Page', 'Accessibility')
-                details = []
                 for q, domain in qos_with_issues:
                     checks = q.get('checks', [])
                     checks_map = {c['check']: c for c in checks}
@@ -449,25 +447,6 @@ class Redmine(IBackend):
                         for check in content_checks
                     )
                     desc += '|' + '|'.join(cells) + '|\n'
-
-                    messages = []
-                    for check in checks:
-                        status = check.get('status')
-                        if status not in ('FAIL', 'WARN', 'ERROR', 'SKIP'):
-                            continue
-                        provider = check.get('bot_protection')
-                        if provider:
-                            message = f'Bot Protection ({provider})'
-                        elif check.get('details'):
-                            message = f"{check['check']} {status_icons[status]} {check['details']}"
-                        else:
-                            continue
-                        messages.append(escape(self._sanitize_cell(message), quote=False))
-                    if messages:
-                        label = escape(f'{name} ({domain})', quote=False)
-                        details.append(f'* {label}: ' + ' · '.join(dict.fromkeys(messages)))
-                if details:
-                    desc += '\nh3. QoS Check Details\n\n' + '\n'.join(details) + '\n'
 
         # Section 4: Other Issues (filtered from noise)
         others = report.get('other_errors', [])
