@@ -110,7 +110,15 @@ async def run_all_checks(
 
 
 async def run_qos_checks(data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    targets = [(item, endpoint) for item in data if item for endpoint in split_endpoints(item.get('endpoint'))]
+    targets = []
+    for item in data:
+        if not item:
+            continue
+        name = str(item.get('name') or '')
+        if 'anubis' in name.lower():
+            logger.info('Skipping QoS checks for Anubis workload %s', name)
+            continue
+        targets.extend((item, endpoint) for endpoint in split_endpoints(item.get('endpoint')))
     if not targets:
         logger.warning('No service endpoints were available for QoS checks')
         return []

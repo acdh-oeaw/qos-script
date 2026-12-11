@@ -199,6 +199,24 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.assertNotIn('review-service', description)
         self.assertIn('live-service', description)
 
+    def test_omits_qos_rows_by_service_name(self):
+        names = ('archive-rest-in-peace', 'scheduled-Jobs-worker', 'live-service')
+        report = {'qos': [
+            {
+                'name': name,
+                'endpoint': 'https://live.example.invalid/jobs',
+                'checks': [{'check': 'Reachability', 'status': 'FAIL'}],
+            }
+            for name in names
+        ]}
+
+        self.redmine.saveStructuredReport(report)
+
+        description = self.redmine.session.calls[0][1]['issue']['description']
+        self.assertNotIn('|archive-rest-in-peace|', description)
+        self.assertNotIn('|scheduled-Jobs-worker|', description)
+        self.assertIn('|live-service|', description)
+
     def test_omits_qos_rows_by_hostname(self):
         endpoints = {
             'development-service': 'https://demo.acdh-dev.oeaw.ac.at',

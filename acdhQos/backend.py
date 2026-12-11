@@ -407,6 +407,9 @@ class Redmine(IBackend):
         if qos:
             qos_with_issues = []
             for q in qos:
+                service_name = str(q.get('name') or '').lower()
+                if 'rest-in-peace' in service_name or 'jobs' in service_name:
+                    continue
                 endpoint = q.get('endpoint') or ''
                 if '://' not in endpoint:
                     endpoint = '//' + endpoint

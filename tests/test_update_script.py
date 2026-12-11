@@ -1,8 +1,10 @@
+import asyncio
 import importlib.machinery
 import importlib.util
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / 'scripts' / 'qos-script-update-redmine'
@@ -19,6 +21,15 @@ class UpdateScriptTests(unittest.TestCase):
         )
 
         self.assertEqual(endpoints, ['https://a.example', 'https://b.example'])
+
+    def test_anubis_workload_is_skipped_before_qos_clients_are_opened(self):
+        data = [{'name': 'demo-Anubis-proxy', 'endpoint': 'https://demo.example.invalid'}]
+
+        with patch.object(update_script, 'ResilientHttpClient') as client, self.assertLogs(update_script.logger):
+            results = asyncio.run(update_script.run_qos_checks(data))
+
+        self.assertEqual(results, [])
+        client.assert_not_called()
 
     def make_args(self):
         return SimpleNamespace(
