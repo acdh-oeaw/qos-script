@@ -4,6 +4,7 @@ import logging
 import re
 import time
 import urllib
+from html import escape
 import requests
 from requests.exceptions import RequestException
 
@@ -251,13 +252,6 @@ class Redmine(IBackend):
         )
         return any(marker in text for marker in excluded_markers)
 
-    def _is_review_domain(self, value):
-        """Return True for ephemeral review hostnames that should be omitted from QoS reports."""
-        if not value:
-            return False
-        text = value.lower() if isinstance(value, str) else str(value).lower()
-        return 'review' in text
-
     def _extract_field(self, text, field_name):
         """Extract a field value from formatted text like '* Name: value'."""
         match = re.search(rf'\*?{field_name}:\*?\s*(\S+)', text)
@@ -365,7 +359,10 @@ class Redmine(IBackend):
         desc = ''
 
         # Section 1: Missing Redmine ID
-        missing = report.get('missing_id', [])
+        missing = [
+            m for m in report.get('missing_id', [])
+            if 'review' not in str(m.get('name') or '').lower()
+        ]
         if missing:
             desc += 'h2. Missing Redmine ID\n\n'
             desc += '|Project|Users|Namespace|Deployment|Endpoint|\n'
@@ -378,7 +375,7 @@ class Redmine(IBackend):
                     self._sanitize_cell(m.get('endpoint', '')),
                 )
 
-        # Section 2: Duplicate Redmine ID
+        # Section 2: Duplicated Redmine ID
         dupes = report.get('duplicates', [])
         if dupes:
             filtered_dupes = [
@@ -387,9 +384,13 @@ class Redmine(IBackend):
                     self._is_dev_domain(d.get(field, ''))
                     for field in ('endpoint', 'endpoint_1', 'endpoint_2', 'domain', 'domain_1', 'domain_2')
                 )
+                and not any(
+                    '-dev' in str(d.get(field) or '').rsplit('@', 1)[-1].lower()
+                    for field in ('name_1', 'name_2')
+                )
             ]
             if filtered_dupes:
-                desc += '\nh2. Duplicate Redmine ID\n\n'
+                desc += '\nh2. Duplicated Redmine ID\n\n'
                 desc += '|Redmine ID|Project|Users|Namespace|Deployment 1|Deployment 2|\n'
                 for d in filtered_dupes:
                     desc += '|%s|%s|%s|%s|%s|%s|\n' % (
@@ -404,17 +405,24 @@ class Redmine(IBackend):
         # Section 3: QoS Checks (only services with at least one issue)
         qos = report.get('qos', [])
         if qos:
-            qos_with_issues = [
-                q for q in qos
-                if not self._is_review_domain(q.get('endpoint', '')) and any(
+            qos_with_issues = []
+            for q in qos:
+                endpoint = q.get('endpoint') or ''
+                if '://' not in endpoint:
+                    endpoint = '//' + endpoint
+                parsed_endpoint = urllib.parse.urlsplit(endpoint)
+                hostname = parsed_endpoint.hostname or ''
+                if any(marker in hostname for marker in ('review', 'noske', 'hpirker', 'acdh-dev.oeaw.ac.at')):
+                    continue
+                if any(
                     c.get('status', '') in ('FAIL', 'WARN', 'ERROR', 'SKIP')
                     for c in q.get('checks', [])
-                )
-            ]
+                ):
+                    qos_with_issues.append((q, parsed_endpoint.netloc.rsplit('@', 1)[-1]))
             if qos_with_issues:
                 desc += '\nh2. QoS Checks\n\n'
-                desc += '|Redmine ID|Service|Domain|Type|Reachable|Logo|Helpdesk|Imprint|Accessibility|\n'
-                for q in qos_with_issues:
+                desc += '|_. Redmine ID|_. Service|_. Domain|_. Type|_. Reachable|_. Logo|_. Helpdesk|_. Imprint|_. Accessibility|\n'
+                for q, domain in qos_with_issues:
                     checks = q.get('checks', [])
                     checks_map = {c['check']: c for c in checks}
 
@@ -428,25 +436,25 @@ class Redmine(IBackend):
                         elif s == 'FAIL':
                             details = self._sanitize_cell(d)
                             if details:
-                                return f'✗ {details[:120]}'
+                                return f'✗ {escape(details[:120], quote=False)}'
                             return '✗'
                         elif s == 'WARN':
                             details = self._sanitize_cell(d)
                             if details:
                                 if 'max_retries_exceeded' in details.lower() or 'circuit_breaker_open' in details.lower():
                                     return '⚠️ Unreachable'
-                                return '!/images/warning.png! ' + details[:120]
+                                return '!/images/warning.png! ' + escape(details[:120], quote=False)
                             return '!/images/warning.png!'
                         elif s == 'SKIP':
                             provider = checks_map[check_name].get('bot_protection')
                             if provider:
-                                provider = self._sanitize_cell(provider)
+                                provider = escape(self._sanitize_cell(provider), quote=False)
                                 return f'Bot Protection ({provider})'
                             return '-'
                         elif s == 'ERROR':
                             details = self._sanitize_cell(d)
                             if details:
-                                return f'⚙ {details[:120]}'
+                                return f'⚙ {escape(details[:120], quote=False)}'
                             return '⚙'
                         return '-'
 
@@ -459,21 +467,19 @@ class Redmine(IBackend):
                         elif s == 'FAIL':
                             details = self._sanitize_cell(d)
                             if details:
-                                return f'✗ {details[:30]}'
+                                return f'✗ {escape(details[:30], quote=False)}'
                             return '✗'
                         elif s == 'SKIP':
                             provider = r.get('bot_protection')
                             if provider:
-                                provider = self._sanitize_cell(provider)
+                                provider = escape(self._sanitize_cell(provider), quote=False)
                                 return f'Bot Protection ({provider})'
                             if d:
-                                return f'- {self._sanitize_cell(d)[:30]}'
+                                return '- ' + escape(self._sanitize_cell(d)[:30], quote=False)
                             return '-'
                         return '-'
 
                     stype = q.get('service_type', 'Unknown')
-                    endpoint = q.get('endpoint', '')
-                    domain = endpoint.replace('https://', '').replace('http://', '').split('/')[0].split('\n')[0] if endpoint else ''
 
                     if stype == 'Backend':
                         row = '|%s|%s|%s|Backend|%s|-|-|-|-|' % (
@@ -487,7 +493,7 @@ class Redmine(IBackend):
                             self._format_redmine_id(q.get('redmine_id', '')),
                             self._sanitize_cell(q.get('name', '')),
                             self._sanitize_cell(domain),
-                            stype,
+                            self._sanitize_cell(stype),
                             reachable_icon(),
                             icon('ACDH Logo'),
                             icon('Helpdesk Email'),

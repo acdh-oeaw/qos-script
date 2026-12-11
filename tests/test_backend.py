@@ -141,6 +141,33 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.assertIn('demo-service', description)
         self.assertIn('Missing Redmine ID', description)
 
+    def test_omits_missing_id_rows_for_review_deployments(self):
+        report = {'missing_id': [
+            {'name': 'demo-Review-42', 'endpoint': 'https://live.example.invalid'},
+            {'name': 'demo-production', 'endpoint': 'https://review.example.invalid'},
+        ]}
+
+        self.redmine.saveStructuredReport(report)
+
+        description = self.redmine.session.calls[0][1]['issue']['description']
+        self.assertNotIn('demo-Review-42', description)
+        self.assertIn('demo-production', description)
+
+    def test_omits_duplicate_rows_with_dev_in_either_deployment_name(self):
+        report = {'duplicates': [
+            {'redmine_id': '121', 'name_1': 'first-DEV-api', 'name_2': 'cluster@second-prod'},
+            {'redmine_id': '122', 'name_1': 'first-prod', 'name_2': 'cluster@second-dev'},
+            {'redmine_id': '123', 'name_1': 'first-prod', 'name_2': 'cluster-dev@second-prod'},
+        ]}
+
+        self.redmine.saveStructuredReport(report)
+
+        description = self.redmine.session.calls[0][1]['issue']['description']
+        self.assertIn('h2. Duplicated Redmine ID', description)
+        self.assertNotIn('#121', description)
+        self.assertNotIn('#122', description)
+        self.assertIn('#123', description)
+
     def test_omits_qos_rows_for_review_like_domains(self):
         report = {
             'qos': [
@@ -172,19 +199,28 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.assertNotIn('review-service', description)
         self.assertIn('live-service', description)
 
-    def test_includes_qos_rows_for_acdh_dev_domains(self):
+    def test_omits_qos_rows_by_hostname(self):
+        endpoints = {
+            'development-service': 'https://demo.acdh-dev.oeaw.ac.at',
+            'development-root': 'https://acdh-dev.oeaw.ac.at',
+            'search-service': 'https://corpus-NosKe.example.invalid',
+            'personal-service': 'https://hpirker-test.example.invalid',
+            'live-service': 'https://live.example.invalid/noske/hpirker/acdh-dev.oeaw.ac.at',
+            'other-development-service': 'https://demo.acdh-ch-dev.oeaw.ac.at',
+        }
         report = {
             'qos': [
                 {
                     'redmine_id': '795',
-                    'name': 'development-service',
-                    'endpoint': 'https://demo.acdh-dev.oeaw.ac.at',
+                    'name': name,
+                    'endpoint': endpoint,
                     'service_type': 'Service',
                     'checks': [
                         {'check': 'Reachability', 'status': 'PASS', 'details': 'HTTP 200'},
                         {'check': 'ACDH Logo', 'status': 'FAIL', 'details': 'missing'},
                     ],
-                },
+                }
+                for name, endpoint in endpoints.items()
             ],
         }
 
@@ -192,8 +228,34 @@ class SaveStructuredReportTests(unittest.TestCase):
 
         description = self.redmine.session.calls[0][1]['issue']['description']
 
-        self.assertIn('development-service', description)
-        self.assertIn('demo.acdh-dev.oeaw.ac.at', description)
+        self.assertNotIn('|development-service|', description)
+        self.assertNotIn('|development-root|', description)
+        self.assertNotIn('|search-service|', description)
+        self.assertNotIn('|personal-service|', description)
+        self.assertIn('|live-service|live.example.invalid|', description)
+        self.assertIn('|other-development-service|demo.acdh-ch-dev.oeaw.ac.at|', description)
+
+    def test_keeps_accessibility_details_in_the_last_textile_cell(self):
+        report = {'qos': [{
+            'redmine_id': '796',
+            'name': 'accessible-test',
+            'endpoint': 'https://live.example.invalid',
+            'service_type': 'Frontend',
+            'checks': [
+                {'check': 'Reachability', 'status': 'PASS'},
+                {'check': 'Accessibility', 'status': 'FAIL', 'details': 'Missing <html> | No <h1>\nMissing <title>'},
+            ],
+        }]}
+
+        self.redmine.saveStructuredReport(report)
+
+        description = self.redmine.session.calls[0][1]['issue']['description']
+        header, row = [line for line in description.splitlines() if line.startswith('|')]
+        self.assertTrue(header.endswith('|_. Accessibility|'))
+        self.assertEqual(len(header.strip('|').split('|')), 9)
+        cells = row.strip('|').split('|')
+        self.assertEqual(len(cells), 9)
+        self.assertEqual(cells[-1], '✗ Missing &lt;html&gt; / No &lt;h1&gt; Missing &lt;title&gt;')
 
     def test_omits_passing_services_and_marks_passed_checks(self):
         report = {
