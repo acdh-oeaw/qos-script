@@ -172,6 +172,29 @@ class SaveStructuredReportTests(unittest.TestCase):
         self.assertNotIn('review-service', description)
         self.assertIn('live-service', description)
 
+    def test_includes_qos_rows_for_acdh_dev_domains(self):
+        report = {
+            'qos': [
+                {
+                    'redmine_id': '795',
+                    'name': 'development-service',
+                    'endpoint': 'https://demo.acdh-dev.oeaw.ac.at',
+                    'service_type': 'Service',
+                    'checks': [
+                        {'check': 'Reachability', 'status': 'PASS', 'details': 'HTTP 200'},
+                        {'check': 'ACDH Logo', 'status': 'FAIL', 'details': 'missing'},
+                    ],
+                },
+            ],
+        }
+
+        self.redmine.saveStructuredReport(report)
+
+        description = self.redmine.session.calls[0][1]['issue']['description']
+
+        self.assertIn('development-service', description)
+        self.assertIn('demo.acdh-dev.oeaw.ac.at', description)
+
     def test_omits_passing_services_and_marks_passed_checks(self):
         report = {
             'qos': [

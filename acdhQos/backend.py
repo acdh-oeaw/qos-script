@@ -230,7 +230,7 @@ class Redmine(IBackend):
         return f'#{str(redmine_id)}'
 
     def _is_dev_domain(self, value):
-        """Return True for development-like hostnames that should be excluded from QoS report tables."""
+        """Return True for development-like hostnames excluded from duplicate report rows."""
         if not value:
             return False
         if isinstance(value, str):
@@ -250,6 +250,13 @@ class Redmine(IBackend):
             'main',
         )
         return any(marker in text for marker in excluded_markers)
+
+    def _is_review_domain(self, value):
+        """Return True for ephemeral review hostnames that should be omitted from QoS reports."""
+        if not value:
+            return False
+        text = value.lower() if isinstance(value, str) else str(value).lower()
+        return 'review' in text
 
     def _extract_field(self, text, field_name):
         """Extract a field value from formatted text like '* Name: value'."""
@@ -399,7 +406,7 @@ class Redmine(IBackend):
         if qos:
             qos_with_issues = [
                 q for q in qos
-                if not self._is_dev_domain(q.get('endpoint', '')) and any(
+                if not self._is_review_domain(q.get('endpoint', '')) and any(
                     c.get('status', '') in ('FAIL', 'WARN', 'ERROR', 'SKIP')
                     for c in q.get('checks', [])
                 )
