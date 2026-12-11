@@ -109,19 +109,27 @@ class Rancher(ICluster):
             workloads = self._get_collection(f'{self.base_url}/project/{project["id"]}/workloads')
             ingresses = self._get_collection(f'{self.base_url}/project/{project["id"]}/ingresses')
             logging.info('Project %s contains %d workloads and %d ingresses', project['name'], len(workloads), len(ingresses))
+            services = None
 
             for workload in workloads:
                 if workload['type'] in self.skipTypes:
                     logging.debug('Skipping workload %s due to type filter', workload['name'])
                     continue
                 associated_ingresses = self._associated_ingresses(workload, ingresses)
+                matched_services = ()
+                if not associated_ingresses and ingresses and workload.get('workloadLabels'):
+                    if services is None:
+                        services = self._get_collection(f'{self.base_url}/project/{project["id"]}/services')
+                        logging.info('Project %s contains %d services', project['name'], len(services))
+                    matched_services = self._matching_service_names(workload, services)
+                    associated_ingresses = self._associated_ingresses(workload, ingresses, matched_services)
                 if not associated_ingresses:
                     logging.debug(
                         'Skipping workload %s because no verified ingress association was found',
                         workload['name'],
                     )
                     continue
-                item = self.processWorkload(workload, project, associated_ingresses)
+                item = self.processWorkload(workload, project, associated_ingresses, service_names=matched_services)
                 if item is not None:
                     data.append(item)
 
@@ -159,10 +167,11 @@ class Rancher(ICluster):
                 paths = [paths]
             for path in paths:
                 backend = path.get('backend') or {}
-                if isinstance(backend, dict):
-                    service = backend.get('serviceName') or backend.get('serviceId')
-                    if service:
-                        names.append(str(service))
+                if not isinstance(backend, dict):
+                    backend = {}
+                service = path.get('serviceId') or backend.get('serviceId') or backend.get('serviceName')
+                if service:
+                    names.append(str(service))
 
         return names
 
@@ -170,15 +179,33 @@ class Rancher(ICluster):
         value = str(ref).strip().rstrip('/')
         return value.replace('/', ':').split(':')[-1]
 
-    def _associated_ingresses(self, workload, ingresses):
+    def _matching_service_names(self, workload, services):
+        namespace = self._namespace(workload)
+        labels = workload.get('workloadLabels') or {}
+        names = set()
+        for service in services:
+            selector = service.get('selector')
+            if self._namespace(service) != namespace or not isinstance(selector, dict) or not selector:
+                continue
+            if service.get('name') and all(labels.get(key) == value for key, value in selector.items()):
+                names.add(service['name'])
+        return names
+
+    def _associated_ingresses(self, workload, ingresses, matched_services=()):
         namespace = self._namespace(workload)
         workload_id = workload.get('id')
         service_refs = self._workload_service_refs(workload)
-        service_names = {self._ref_name(ref) for ref in service_refs}
+        service_names = {self._ref_name(ref) for ref in service_refs}.union(matched_services)
+        ingress_refs = {endpoint.get('ingressName') for endpoint in workload.get('publicEndpoints') or []}
         associated = []
 
         for ingress in ingresses:
             if namespace is None or self._namespace(ingress) != namespace:
+                continue
+
+            ingress_name = ingress.get('name')
+            if ingress_name and (ingress_name in ingress_refs or f'{namespace}:{ingress_name}' in ingress_refs):
+                associated.append(ingress)
                 continue
 
             directly_related = False
@@ -313,7 +340,7 @@ class Rancher(ICluster):
                 urls.append(f'{scheme}://{hostname}')
         return urls
 
-    def processWorkload(self, cfg, pcfg, ingresses=None):
+    def processWorkload(self, cfg, pcfg, ingresses=None, *, service_names=()):
         name = cfg['name']
         type = cfg['type']
         namespace = cfg.get('namespaceId', '').split(':')[-1] if cfg.get('namespaceId') else ''
@@ -323,7 +350,7 @@ class Rancher(ICluster):
             logging.info(f"Skipping workload {name} because it is a helper/service deployment")
             return None
 
-        associated_ingresses = self._associated_ingresses(cfg, ingresses or [])
+        associated_ingresses = self._associated_ingresses(cfg, ingresses or [], service_names)
 
         redmineId = self.getLabel(cfg, 'ID')
         if not redmineId:

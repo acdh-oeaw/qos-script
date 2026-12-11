@@ -260,7 +260,7 @@ class HarvestTests(unittest.TestCase):
             'tls': True,
         }
 
-    def configure_collections(self, workloads, ingresses):
+    def configure_collections(self, workloads, ingresses, services=()):
         collections = {
             'https://example.invalid/projects': [
                 {
@@ -271,6 +271,7 @@ class HarvestTests(unittest.TestCase):
             ],
             'https://example.invalid/project/proj-1/workloads': workloads,
             'https://example.invalid/project/proj-1/ingresses': ingresses,
+            'https://example.invalid/project/proj-1/services': services,
             'https://example.invalid/project/proj-1/projectRoleTemplateBindings': [],
         }
         self.rancher._get_collection = lambda url: collections[url]
@@ -301,6 +302,52 @@ class HarvestTests(unittest.TestCase):
         self.assertEqual(result[0]['name'], 'actual-workload')
         self.assertEqual(result[0]['endpoint'], 'https://app.example.org')
         self.assertEqual(result[0]['id'], '18419')
+
+    def test_harvest_matches_rancher_ingress_through_service_selector(self):
+        frontend = self.make_workload('frontend', 'demo', 'deployment:demo:frontend', None)
+        backend = self.make_workload('backend', 'demo', 'deployment:demo:backend', None)
+        frontend.pop('serviceIds')
+        backend.pop('serviceIds')
+        frontend['workloadLabels'] = {'app': 'demo', 'component': 'frontend'}
+        backend['workloadLabels'] = {'app': 'demo', 'component': 'backend'}
+        ingress = self.make_ingress('public', 'demo', 'web', 'app.example.org', redmine_id='18419')
+        ingress['rules'][0]['paths'] = [{'serviceId': 'demo:web'}]
+        services = [
+            {'name': 'web', 'namespaceId': 'demo', 'selector': {'app': 'demo', 'component': 'frontend'}},
+            {'name': 'web', 'namespaceId': 'other', 'selector': {'app': 'demo', 'component': 'backend'}},
+        ]
+        self.configure_collections([frontend, backend], [ingress], services)
+
+        result = self.rancher.harvest()
+
+        self.assertEqual([(item['name'], item['id'], item['endpoint']) for item in result], [
+            ('frontend', '18419', 'https://app.example.org'),
+        ])
+
+    def test_harvest_uses_ingress_reference_from_workload_public_endpoint(self):
+        workload = self.make_workload('frontend', 'demo', 'deployment:demo:frontend', None)
+        workload.pop('serviceIds')
+        workload['publicEndpoints'] = [{
+            'ingressName': 'demo:public-ingress',
+            'hostname': 'app.example.org',
+            'protocol': 'HTTPS',
+        }]
+        other_ingress = self.make_ingress(
+            'public-ingress', 'other', 'backend', 'other.example.org', redmine_id='12345',
+        )
+        ingress = self.make_ingress(
+            'public-ingress', 'demo', 'backend', 'app.example.org', redmine_id='18419',
+        )
+        self.configure_collections([workload], [other_ingress, ingress])
+
+        result = self.rancher.harvest()
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['id'], '18419')
+        self.assertEqual(result[0]['endpoint'], 'https://app.example.org')
+
+        workload['publicEndpoints'][0]['ingressName'] = 'other:public-ingress'
+        self.assertEqual(self.rancher.harvest(), [])
 
     def test_harvest_keeps_same_name_workloads_in_separate_namespaces(self):
         workloads = [
