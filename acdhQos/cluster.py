@@ -114,16 +114,204 @@ class Rancher(ICluster):
                 if workload['type'] in self.skipTypes:
                     logging.debug('Skipping workload %s due to type filter', workload['name'])
                     continue
-                has_ingress = any(workload['name'] in ingress.get('name', '') for ingress in ingresses)
-                if not has_ingress:
-                    logging.debug('Skipping workload %s because no matching ingress was found', workload['name'])
+                associated_ingresses = self._associated_ingresses(workload, ingresses)
+                if not associated_ingresses:
+                    logging.debug(
+                        'Skipping workload %s because no verified ingress association was found',
+                        workload['name'],
+                    )
                     continue
-                item = self.processWorkload(workload, project, ingresses)
+                item = self.processWorkload(workload, project, associated_ingresses)
                 if item is not None:
                     data.append(item)
 
         logging.info('Rancher harvest completed with %d service workloads', len(data))
         return data
+
+    def _namespace(self, cfg):
+        namespace_id = cfg.get('namespaceId')
+        if not namespace_id:
+            return None
+        return str(namespace_id).split(':')[-1]
+
+    def _workload_service_refs(self, cfg):
+        refs = []
+        for key in ('serviceIds', 'serviceId', 'services'):
+            value = cfg.get(key)
+            if isinstance(value, (list, tuple, set)):
+                refs.extend(value)
+            elif isinstance(value, dict):
+                refs.extend(value.keys())
+                refs.extend(value.values())
+            elif value:
+                refs.append(value)
+        return refs
+
+    def _ingress_service_names(self, ingress):
+        names = []
+        rules = ingress.get('rules') or []
+        if isinstance(rules, dict):
+            rules = [rules]
+
+        for rule in rules:
+            paths = rule.get('paths') or []
+            if isinstance(paths, dict):
+                paths = [paths]
+            for path in paths:
+                backend = path.get('backend') or {}
+                if isinstance(backend, dict):
+                    service = backend.get('serviceName') or backend.get('serviceId')
+                    if service:
+                        names.append(str(service))
+
+        return names
+
+    def _ref_name(self, ref):
+        value = str(ref).strip().rstrip('/')
+        return value.replace('/', ':').split(':')[-1]
+
+    def _associated_ingresses(self, workload, ingresses):
+        namespace = self._namespace(workload)
+        workload_id = workload.get('id')
+        service_refs = self._workload_service_refs(workload)
+        service_names = {self._ref_name(ref) for ref in service_refs}
+        associated = []
+
+        for ingress in ingresses:
+            if namespace is None or self._namespace(ingress) != namespace:
+                continue
+
+            directly_related = False
+            if workload_id:
+                for key in ('targetWorkloadIds', 'workloadIds'):
+                    ids = ingress.get(key) or []
+                    if isinstance(ids, str):
+                        ids = [ids]
+                    if workload_id in ids:
+                        directly_related = True
+                        break
+
+            backend_related = bool(
+                service_names
+                and {
+                    self._ref_name(name)
+                    for name in self._ingress_service_names(ingress)
+                }.intersection(service_names)
+            )
+            if directly_related or backend_related:
+                associated.append(ingress)
+
+        return associated
+
+    def _is_excluded_hostname(self, hostname):
+        return (
+            hostname.startswith('le-')
+            or hostname.endswith('acdh-cluster-2.arz.oeaw.ac.at')
+            or '-main' in hostname
+            or '-default' in hostname
+        )
+
+    def _public_endpoint_urls(self, cfg):
+        urls = []
+        domains = []
+        for endpoint in cfg.get('publicEndpoints') or []:
+            protocol = endpoint.get('protocol')
+            if not protocol:
+                continue
+            scheme = str(protocol).lower()
+            if scheme not in ('http', 'https'):
+                continue
+
+            hostnames = endpoint.get('hostname')
+            if hostnames:
+                hostnames = [hostnames]
+            else:
+                hostnames = endpoint.get('addresses') or []
+
+            for hostname in hostnames:
+                cleaned_hostname = str(hostname).split(':')[0].strip().lower()
+                if not cleaned_hostname:
+                    continue
+                if self._is_excluded_hostname(cleaned_hostname):
+                    domains.append(cleaned_hostname)
+                    continue
+                urls.append(f'{scheme}://{cleaned_hostname}')
+                domains.append(cleaned_hostname)
+
+        return sorted(set(urls)), domains
+
+    def _ingress_scheme(self, ingress, hostname):
+        protocol = ingress.get('protocol') or ingress.get('scheme')
+        if protocol:
+            scheme = str(protocol).lower()
+            if scheme in ('http', 'https'):
+                return scheme
+
+        for endpoint in ingress.get('publicEndpoints') or []:
+            endpoint_host = endpoint.get('hostname')
+            if endpoint_host and str(endpoint_host).split(':')[0].lower() == hostname:
+                protocol = endpoint.get('protocol')
+                if protocol:
+                    scheme = str(protocol).lower()
+                    if scheme in ('http', 'https'):
+                        return scheme
+
+        rules = ingress.get('rules') or []
+        if isinstance(rules, dict):
+            rules = [rules]
+        for rule in rules:
+            rule_host = rule.get('host')
+            if rule_host and str(rule_host).split(':')[0].lower() == hostname:
+                protocol = rule.get('protocol') or rule.get('scheme')
+                if protocol:
+                    scheme = str(protocol).lower()
+                    if scheme in ('http', 'https'):
+                        return scheme
+                if isinstance(rule.get('tls'), bool):
+                    return 'https' if rule['tls'] else 'http'
+
+        tls = ingress.get('tls')
+        if isinstance(tls, bool):
+            return 'https' if tls else 'http'
+        if isinstance(tls, list):
+            for entry in tls:
+                if not isinstance(entry, dict):
+                    continue
+                hosts = entry.get('hosts') or []
+                if hostname in [str(host).lower() for host in hosts]:
+                    return 'https'
+            return 'http'
+
+        return None
+
+    def _ingress_hosts(self, ingress):
+        hosts = []
+        if ingress.get('host'):
+            hosts.append(ingress['host'])
+
+        for endpoint in ingress.get('publicEndpoints') or []:
+            if endpoint.get('hostname'):
+                hosts.append(endpoint['hostname'])
+            hosts.extend(endpoint.get('addresses') or [])
+
+        rules = ingress.get('rules') or []
+        if isinstance(rules, dict):
+            rules = [rules]
+        for rule in rules:
+            if rule.get('host'):
+                hosts.append(rule['host'])
+
+        return sorted({str(host).split(':')[0].strip().lower() for host in hosts if host})
+
+    def _ingress_endpoint_urls(self, ingress):
+        urls = []
+        for hostname in self._ingress_hosts(ingress):
+            if self._is_excluded_hostname(hostname):
+                continue
+            scheme = self._ingress_scheme(ingress, hostname)
+            if scheme:
+                urls.append(f'{scheme}://{hostname}')
+        return urls
 
     def processWorkload(self, cfg, pcfg, ingresses=None):
         name = cfg['name']
@@ -135,50 +323,35 @@ class Rancher(ICluster):
             logging.info(f"Skipping workload {name} because it is a helper/service deployment")
             return None
 
+        associated_ingresses = self._associated_ingresses(cfg, ingresses or [])
+
         redmineId = self.getLabel(cfg, 'ID')
-        if not redmineId and ingresses:
-            for ingress in ingresses:
-                if name in ingress.get('name', ''):
-                    redmineId = self.getLabel(ingress, 'ID')
-                    if redmineId:
-                        break
+        if not redmineId:
+            for ingress in associated_ingresses:
+                redmineId = self.getLabel(ingress, 'ID')
+                if redmineId:
+                    break
 
-        endpoint = []
-        endpoint_domains = []
-        for i in cfg['publicEndpoints'] if 'publicEndpoints' in cfg and cfg['publicEndpoints'] is not None else []:
-            if 'addresses' not in i and 'hostname' not in i:
-                continue
+        endpoint_urls, endpoint_domains = self._public_endpoint_urls(cfg)
+        if not endpoint_urls:
+            ingress_urls = []
+            for ingress in associated_ingresses:
+                ingress_urls.extend(self._ingress_endpoint_urls(ingress))
+            endpoint_urls = sorted(set(ingress_urls))
 
-            hostnames = []
-            if 'hostname' in i:
-                hostnames = [i['hostname']]
-            elif 'addresses' in i:
-                hostnames = i['addresses']
-
-            if not hostnames:
-                continue
-
-            for hostname in hostnames:
-                cleaned_hostname = hostname.split(':')[0].strip().lower()
-                if cleaned_hostname.startswith('le-'):
-                    endpoint_domains.append(cleaned_hostname)
-                    continue
-                if cleaned_hostname.endswith('acdh-cluster-2.arz.oeaw.ac.at'):
-                    endpoint_domains.append(cleaned_hostname)
-                    continue
-                if '-main' in cleaned_hostname or '-default' in cleaned_hostname:
-                    endpoint_domains.append(cleaned_hostname)
-                    continue
-                endpoint.append(i['protocol'].lower() + '://' + cleaned_hostname)
-                endpoint_domains.append(cleaned_hostname)
-
-        endpoint = '\n'.join(sorted(set(endpoint)))
+        endpoint = '\n'.join(endpoint_urls)
 
         if not endpoint:
             if endpoint_domains and all(domain.endswith('acdh-cluster-2.arz.oeaw.ac.at') for domain in endpoint_domains):
                 logging.info(f"Skipping workload {name} because all ingress domains are internal cluster domains")
                 return None
-            logging.info(f"Skipping workload {name} because it has no ingress/endpoint")
+            if ingresses and not associated_ingresses:
+                logging.info(
+                    'Skipping workload %s because available ingress data cannot establish ownership',
+                    name,
+                )
+            else:
+                logging.info(f"Skipping workload {name} because it has no ingress/endpoint")
             return None
 
         techStack = '\n'.join(sorted({i['image'] for i in cfg['containers']}))

@@ -27,15 +27,25 @@ class ProcessWorkloadTests(unittest.TestCase):
         self.rancher.session = DummySession()
         self.rancher._project_users = {}
 
-    def make_cfg(self, name='demo', publicEndpoints=None, labels=None):
+    def make_cfg(
+        self,
+        name='demo',
+        publicEndpoints=None,
+        labels=None,
+        namespace='demo',
+        workload_id=None,
+        service_ids=None,
+    ):
         if publicEndpoints is None:
             publicEndpoints = [{'protocol': 'https', 'hostname': 'example.com'}]
         return {
             'name': name,
             'type': 'deployment',
-            'namespaceId': 'namespace:demo',
+            'id': workload_id or f'project:namespace:{name}',
+            'namespaceId': f'namespace:{namespace}',
             'containers': [{'image': 'nginx:latest'}],
             'publicEndpoints': publicEndpoints,
+            'serviceIds': service_ids or [],
             'labels': labels or {},
             'workloadLabels': {},
             'annotations': {},
@@ -113,6 +123,215 @@ class ProcessWorkloadTests(unittest.TestCase):
             set(result['endpoint'].split('\n')),
             {'https://example.org', 'https://demo.acdh-dev.oeaw.ac.at'},
         )
+
+    def test_derives_ingress_host_when_public_endpoint_is_missing(self):
+        cfg = self.make_cfg(
+            name='actual-workload',
+            publicEndpoints=[],
+            service_ids=['project:namespace:service:backend-service'],
+        )
+        ingress = {
+            'name': 'front-ingress',
+            'namespaceId': 'namespace:demo',
+            'rules': [
+                {
+                    'host': 'app.example.org',
+                    'paths': [
+                        {'backend': {'serviceName': 'backend-service'}},
+                    ],
+                },
+            ],
+            'tls': True,
+        }
+
+        result = self.rancher.processWorkload(
+            cfg,
+            {'id': 'proj-1', 'name': 'Project', 'clusterId': 'cluster-id'},
+            [ingress],
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result['endpoint'], 'https://app.example.org')
+
+    def test_derives_ingress_host_when_public_endpoints_are_unusable(self):
+        cfg = self.make_cfg(
+            name='actual-workload',
+            publicEndpoints=[
+                {
+                    'protocol': 'https',
+                    'hostname': 'demo.acdh-cluster-2.arz.oeaw.ac.at',
+                },
+            ],
+            service_ids=['project:namespace:service:backend-service'],
+        )
+        ingress = {
+            'name': 'front-ingress',
+            'namespaceId': 'namespace:demo',
+            'rules': [
+                {
+                    'host': 'app.example.org',
+                    'paths': [
+                        {'backend': {'serviceName': 'backend-service'}},
+                    ],
+                },
+            ],
+            'tls': True,
+        }
+
+        result = self.rancher.processWorkload(
+            cfg,
+            {'id': 'proj-1', 'name': 'Project', 'clusterId': 'cluster-id'},
+            [ingress],
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result['endpoint'], 'https://app.example.org')
+
+    def test_internal_only_ingress_remains_excluded(self):
+        cfg = self.make_cfg(
+            name='actual-workload',
+            publicEndpoints=[],
+            service_ids=['project:namespace:service:backend-service'],
+        )
+        ingress = {
+            'name': 'front-ingress',
+            'namespaceId': 'namespace:demo',
+            'rules': [
+                {
+                    'host': 'demo.acdh-cluster-2.arz.oeaw.ac.at',
+                    'paths': [
+                        {'backend': {'serviceName': 'backend-service'}},
+                    ],
+                },
+            ],
+            'tls': True,
+        }
+
+        result = self.rancher.processWorkload(
+            cfg,
+            {'id': 'proj-1', 'name': 'Project', 'clusterId': 'cluster-id'},
+            [ingress],
+        )
+
+        self.assertIsNone(result)
+
+
+class HarvestTests(unittest.TestCase):
+    def setUp(self):
+        self.rancher = Rancher.__new__(Rancher)
+        self.rancher.base_url = 'https://example.invalid'
+        self.rancher.clusters = {'cluster-id': 'test-cluster'}
+        self.rancher.session = DummySession()
+        self.rancher._project_users = {}
+        self.rancher.project = None
+        self.rancher.skipProjects = []
+        self.rancher.skipClusters = []
+        self.rancher.skipTypes = []
+
+    def make_workload(self, name, namespace, workload_id, service_id):
+        return {
+            'name': name,
+            'id': workload_id,
+            'type': 'deployment',
+            'namespaceId': f'namespace:{namespace}',
+            'containers': [{'image': 'nginx:latest'}],
+            'publicEndpoints': [],
+            'serviceIds': [service_id],
+            'labels': {},
+            'workloadLabels': {},
+            'annotations': {},
+            'workloadAnnotations': {},
+        }
+
+    def make_ingress(self, name, namespace, service_name, host, redmine_id=None):
+        labels = {'ID': redmine_id} if redmine_id else {}
+        return {
+            'name': name,
+            'namespaceId': f'namespace:{namespace}',
+            'labels': labels,
+            'rules': [
+                {
+                    'host': host,
+                    'paths': [
+                        {'backend': {'serviceName': service_name}},
+                    ],
+                },
+            ],
+            'tls': True,
+        }
+
+    def configure_collections(self, workloads, ingresses):
+        collections = {
+            'https://example.invalid/projects': [
+                {
+                    'id': 'proj-1',
+                    'name': 'Project',
+                    'clusterId': 'cluster-id',
+                },
+            ],
+            'https://example.invalid/project/proj-1/workloads': workloads,
+            'https://example.invalid/project/proj-1/ingresses': ingresses,
+            'https://example.invalid/project/proj-1/projectRoleTemplateBindings': [],
+        }
+        self.rancher._get_collection = lambda url: collections[url]
+
+    def test_harvest_matches_different_ingress_service_and_workload_names(self):
+        workloads = [
+            self.make_workload(
+                'actual-workload',
+                'demo',
+                'project:namespace:deployment:actual-workload',
+                'project:namespace:service:backend-service',
+            ),
+        ]
+        ingresses = [
+            self.make_ingress(
+                'front-ingress',
+                'demo',
+                'backend-service',
+                'app.example.org',
+                redmine_id='18419',
+            ),
+        ]
+        self.configure_collections(workloads, ingresses)
+
+        result = self.rancher.harvest()
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['name'], 'actual-workload')
+        self.assertEqual(result[0]['endpoint'], 'https://app.example.org')
+        self.assertEqual(result[0]['id'], '18419')
+
+    def test_harvest_keeps_same_name_workloads_in_separate_namespaces(self):
+        workloads = [
+            self.make_workload(
+                'demo',
+                'alpha',
+                'project:namespace:deployment:demo-alpha',
+                'project:namespace:service:alpha-service',
+            ),
+            self.make_workload(
+                'demo',
+                'beta',
+                'project:namespace:deployment:demo-beta',
+                'project:namespace:service:beta-service',
+            ),
+        ]
+        ingresses = [
+            self.make_ingress(
+                'alpha-ingress',
+                'alpha',
+                'alpha-service',
+                'alpha.example.org',
+            ),
+        ]
+        self.configure_collections(workloads, ingresses)
+
+        result = self.rancher.harvest()
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['namespace'], 'alpha')
+        self.assertEqual(result[0]['endpoint'], 'https://alpha.example.org')
 
 
 if __name__ == '__main__':
